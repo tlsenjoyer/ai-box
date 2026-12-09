@@ -5,3 +5,6 @@
 !claude-entrypoint.sh
 !gateway-config.py
 !unbound.conf
+!country-guard.py
+!host-bridge.py
+!session-import.py

@@ -27,6 +27,30 @@ class Checks(unittest.TestCase):
             with self.subTest(key=key, value=value), self.assertRaises(ValueError):
                 module.config({**env, key: value})
 
+    def test_proxy_uri(self):
+        for uri in ('socks5://203.0.113.1:1080:user:p%40ss',
+                    'socks5://user:p%40ss@203.0.113.1:1080'):
+            self.assertEqual(module.config({'SOCKS5_PROXY': uri}),
+                             ('203.0.113.1', 1080, 'socks5://user:p%40ss@203.0.113.1:1080'))
+        env = {'SOCKS5_PROXY': 'socks5://user:pass@proxy.example:1080'}
+        with self.assertRaises(ValueError):
+            module.config(env)
+        self.assertEqual(module.config({**env, 'SOCKS5_BOOTSTRAP_IP': '203.0.113.2'})[0],
+                         '203.0.113.2')
+        for uri in ('https://user:pass@203.0.113.1:1080',
+                    'socks5://user:pass@203.0.113.1:1080/path',
+                    'socks5://user:pass@203.0.113.1:0',
+                    'socks5://user:@203.0.113.1:1080'):
+            with self.subTest(uri=uri), self.assertRaises(ValueError):
+                module.config({'SOCKS5_PROXY': uri})
+
+    def test_country_validation(self):
+        for country, success in [('', True), ('NL', True), ('TR', True), ('ZZ', False), ('NLD', False), ('nl', False)]:
+            result = subprocess.run(['python3', str(ROOT / 'country-guard.py'), '--validate'],
+                                    env={**os.environ, 'EXPECTED_EXIT_COUNTRY': country},
+                                    capture_output=True)
+            self.assertEqual(result.returncode == 0, success, country)
+
     def test_launcher(self):
         with tempfile.TemporaryDirectory(prefix='claude box ') as tmp:
             tmp = Path(tmp)
@@ -35,16 +59,17 @@ class Checks(unittest.TestCase):
             docker.write_text('#!/usr/bin/env python3\nimport json,os,sys\n'
                               'with open(os.environ["CALLS"], "a") as f:\n'
                               ' f.write(json.dumps([sys.argv[1:],os.environ["WORKSPACE_DIR"]])+"\\n")\n'
+                              'if "--format" in sys.argv: print(json.dumps({"services":{"vpn-gateway":{"environment":{"DEV_PORTS":"3000,5173,8000"}}}}))\n'
                               'sys.exit(37 if "run" in sys.argv else 0)\n')
             docker.chmod(0o755)
             link = tmp / 'box link'
             link.symlink_to(ROOT / 'claude-box')
             env = {**os.environ, 'PATH': str(tmp) + ':' + os.environ['PATH'],
-                   'CLAUDE_BOX_ENV': str(tmp / '.env'), 'CALLS': str(tmp / 'calls')}
+                   'DOCKER_GID': '1000', 'CLAUDE_BOX_ENV': str(tmp / '.env'), 'CALLS': str(tmp / 'calls')}
             result = subprocess.run([str(link), '-p', 'one argument with spaces'], cwd=tmp, env=env)
             self.assertEqual(result.returncode, 37)
             calls = [json.loads(line) for line in (tmp / 'calls').read_text().splitlines()]
-            self.assertEqual(len(calls), 4)
+            self.assertEqual(len(calls), 5)
             self.assertEqual(calls[-1][0][-3:], ['claude', '-p', 'one argument with spaces'])
             self.assertTrue(all(call[1] == str(tmp) for call in calls))
             self.assertIn(str(ROOT / 'docker-compose.yml'), calls[-1][0])

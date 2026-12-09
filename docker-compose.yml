@@ -5,14 +5,20 @@ services:
       context: .
       dockerfile: Dockerfile.gateway
     cap_drop: [ALL]
-    cap_add: [NET_ADMIN, SETUID, SETGID, SETPCAP, CHOWN, NET_BIND_SERVICE, KILL]
-    devices: [/dev/net/tun:/dev/net/tun]
+    cap_add: [NET_ADMIN, MKNOD, SETUID, SETGID, SETPCAP, CHOWN, NET_BIND_SERVICE, KILL]
+    device_cgroup_rules: ['c 10:200 rwm']
     security_opt: [no-new-privileges:true]
     environment:
-      SOCKS5_HOST: ${SOCKS5_HOST:?Set SOCKS5_HOST to an IPv4 address}
-      SOCKS5_PORT: ${SOCKS5_PORT:?Set SOCKS5_PORT}
-      SOCKS5_USER: ${SOCKS5_USER:?Set SOCKS5_USER}
-      SOCKS5_PASS: ${SOCKS5_PASS:?Set SOCKS5_PASS}
+      DEV_PORTS: ${DEV_PORTS:-3000,5173,8000}
+      EXPECTED_EXIT_COUNTRY: ${EXPECTED_EXIT_COUNTRY:-}
+      SOCKS5_PROXY: ${SOCKS5_PROXY:-}
+      SOCKS5_BOOTSTRAP_IP: ${SOCKS5_BOOTSTRAP_IP:-}
+      SOCKS5_HOST: ${SOCKS5_HOST:-}
+      SOCKS5_PORT: ${SOCKS5_PORT:-}
+      SOCKS5_USER: ${SOCKS5_USER:-}
+      SOCKS5_PASS: ${SOCKS5_PASS:-}
+      LANG: ${BOX_LOCALE:-en_US.UTF-8}
+      LC_ALL: ${BOX_LOCALE:-en_US.UTF-8}
       TZ: ${TZ:-Europe/Amsterdam}
     volumes:
       - ./resolv.conf:/etc/resolv.conf:ro
@@ -36,6 +42,8 @@ services:
       args:
         HOST_UID: ${HOST_UID:-1000}
         HOST_GID: ${HOST_GID:-1000}
+    working_dir: ${WORKSPACE_DIR:-.}
+    group_add: ["${DOCKER_GID:-0}"]
     network_mode: service:vpn-gateway
     depends_on:
       vpn-gateway:
@@ -44,19 +52,35 @@ services:
     security_opt: [no-new-privileges:true]
     init: true
     environment:
+      LANG: ${BOX_LOCALE:-en_US.UTF-8}
+      LC_ALL: ${BOX_LOCALE:-en_US.UTF-8}
       TZ: ${TZ:-Europe/Amsterdam}
       CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1'
       DISABLE_TELEMETRY: '1'
       DISABLE_ERROR_REPORTING: '1'
+      GIT_AUTHOR_NAME: ${GIT_AUTHOR_NAME:-}
+      GIT_AUTHOR_EMAIL: ${GIT_AUTHOR_EMAIL:-}
+      GIT_COMMITTER_NAME: ${GIT_COMMITTER_NAME:-}
+      GIT_COMMITTER_EMAIL: ${GIT_COMMITTER_EMAIL:-}
       DISABLE_AUTOUPDATER: '1'
     volumes:
       - type: bind
         source: ${WORKSPACE_DIR:-.}
-        target: /workspace
+        target: ${WORKSPACE_DIR:-.}
+      - type: bind
+        source: ${PROJECTS_DIR:-${HOME}/dev}
+        target: ${PROJECTS_DIR:-${HOME}/dev}
+      - type: bind
+        source: ${HOST_SSH_DIR:-${HOME}/.ssh}
+        target: /home/claude/.ssh
+      - ${HOST_BRIDGE_DIR:?Start using claude-box}:/run/claude-box-host:ro
+      - /var/run/docker.sock:/var/run/docker.sock
       - claude-home:/home/claude
+      - mise-data:/opt/mise
       - ./resolv.conf:/etc/resolv.conf:ro
       - /usr/share/zoneinfo/${TZ:-Europe/Amsterdam}:/etc/localtime:ro
     stdin_open: true
     tty: true
 volumes:
   claude-home:
+  mise-data:

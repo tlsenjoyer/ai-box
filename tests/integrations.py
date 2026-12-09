@@ -1,0 +1,174 @@
+#!/usr/bin/env python3
+"""Offline checks at host transport and session-import command boundaries."""
+import json
+import os
+from pathlib import Path
+import socket
+import struct
+import subprocess
+import tempfile
+import time
+import threading
+import unittest
+import uuid
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+class Integrations(unittest.TestCase):
+    def test_host_transport(self):
+        with tempfile.TemporaryDirectory() as raw:
+            tmp = Path(raw)
+            fake = tmp / 'ping'
+            fake.write_text('#!/bin/sh\ncat\nprintf error >&2\nexit 37\n')
+            fake.chmod(0o755)
+            path = str(tmp / 'control.sock')
+            server = subprocess.Popen(['python3', str(ROOT / 'host-bridge.py'), '--serve', path],
+                                      env={**os.environ, 'PATH': raw + ':' + os.environ['PATH']})
+            try:
+                for _ in range(100):
+                    if Path(path).exists():
+                        break
+                    time.sleep(.01)
+                with socket.socket(socket.AF_UNIX) as conn:
+                    conn.settimeout(5)
+                    conn.connect(path)
+                    request = json.dumps(dict(tool='ping', args=['127.0.0.1'], cwd='/home/claude/container-only-directory')).encode()
+                    conn.sendall(struct.pack('!I', len(request)) + request + b'hello')
+                    conn.shutdown(socket.SHUT_WR)
+                    stream = conn.makefile('rb')
+                    output = {b'O': b'', b'E': b'', b'X': b''}
+                    while not output[b'X']:
+                        kind = stream.read(1)
+                        self.assertTrue(kind)
+                        size = struct.unpack('!I', stream.read(4))[0]
+                        output[kind] += stream.read(size)
+                    self.assertEqual(output, {b'O': b'hello', b'E': b'error', b'X': b'37'})
+            finally:
+                server.terminate()
+                server.wait(timeout=5)
+
+    def test_ssh_banner_gate(self):
+        for banner, expected in [(b'SSH-2.0-fixture\r\n', b'0'), (b'HTTP/1.1 200 OK\r\n', b'1')]:
+            with self.subTest(banner=banner), tempfile.TemporaryDirectory() as raw:
+                path = str(Path(raw) / 'control.sock')
+                listener = socket.socket()
+                listener.bind(('127.0.0.1', 0))
+                listener.listen(1)
+                port = listener.getsockname()[1]
+                def endpoint():
+                    remote, _ = listener.accept()
+                    with remote:
+                        remote.sendall(banner)
+                        if expected == b'0':
+                            remote.recv(1024)
+                            remote.sendall(b'ssh payload')
+                    listener.close()
+                thread = threading.Thread(target=endpoint, daemon=True)
+                thread.start()
+                server = subprocess.Popen(['python3', str(ROOT / 'host-bridge.py'), '--serve', path])
+                try:
+                    for _ in range(100):
+                        if Path(path).exists():
+                            break
+                        time.sleep(.01)
+                    with socket.socket(socket.AF_UNIX) as conn:
+                        conn.settimeout(5)
+                        conn.connect(path)
+                        request = json.dumps(dict(tool='connect', args=['127.0.0.1', str(port)], cwd=raw)).encode()
+                        conn.sendall(struct.pack('!I', len(request)) + request + b'SSH-2.0-client\r\n')
+                        conn.shutdown(socket.SHUT_WR)
+                        stream = conn.makefile('rb')
+                        received = b''
+                        while True:
+                            kind = stream.read(1)
+                            self.assertTrue(kind)
+                            size = struct.unpack('!I', stream.read(4))[0]
+                            data = stream.read(size)
+                            if kind == b'X':
+                                self.assertEqual(data, expected)
+                                break
+                            received += data
+                        if expected == b'0':
+                            self.assertIn(b'ssh payload', received)
+                finally:
+                    server.terminate()
+                    server.wait(timeout=5)
+                    listener.close()
+                    thread.join(timeout=5)
+
+    def test_session_copy_and_retry(self):
+        with tempfile.TemporaryDirectory() as raw:
+            tmp = Path(raw)
+            source = tmp / 'source/project'
+            source.mkdir(parents=True)
+            project = tmp / 'project'
+            project.mkdir()
+            session = str(uuid.uuid4())
+            transcript = source / (session + '.jsonl')
+            unc = chr(92) * 2 + 'wsl.localhost' + chr(92) + 'archlinux' + str(project).replace('/', chr(92))
+            rows = [dict(type='user', cwd=unc, version='2.1.202', message={'content': 'fixture'}),
+                    dict(type='assistant', cwd=unc, version='2.1.202', message={'content': 'saved context'})]
+            transcript.write_text(''.join(json.dumps(row) + '\n' for row in rows))
+            child = source / session / 'subagents'
+            child.mkdir(parents=True)
+            (child / 'agent-test.jsonl').write_text(json.dumps(rows[1]) + '\n')
+            history = tmp / 'file-history' / session
+            history.mkdir(parents=True)
+            (history / 'file-backup').write_text('fixture backup')
+            unrelated = source.parent / 'unrelated-project'
+            unrelated.mkdir()
+            (unrelated / (str(uuid.uuid4()) + '.jsonl')).write_text(json.dumps(dict(type='assistant', cwd='/other-project')) + '\n{partial')
+            stage = tmp / 'stage'
+            subprocess.run(['python3', str(ROOT / 'session-import.py'), '--prepare', str(stage),
+                            str(project), str(source.parent)], check=True)
+            env = {**os.environ, 'HOME': str(tmp / 'home')}
+            command = ['python3', str(ROOT / 'session-import.py'), '--install', str(stage)]
+            subprocess.run(command, cwd=project, env=env, check=True)
+            installed = next((tmp / 'home/.claude/projects').glob('*/*.jsonl'))
+            self.assertIn('saved context', installed.read_text())
+            self.assertEqual(json.loads(installed.read_text().splitlines()[0])['cwd'], str(project))
+            self.assertEqual((tmp / 'home/.claude/file-history' / session / 'file-backup').read_text(), 'fixture backup')
+            self.assertTrue((installed.with_suffix('') / 'subagents/agent-test.jsonl').exists())
+            installed.write_text(installed.read_text() + '{"type":"assistant","message":"continued"}\n')
+            subprocess.run(command, cwd=project, env=env, check=True)
+            self.assertIn('continued', installed.read_text())
+            self.assertNotIn('continued', transcript.read_text())
+            transcript.write_text('{"incomplete":')
+            result = subprocess.run(['python3', str(ROOT / 'session-import.py'), '--prepare',
+                                     str(tmp / 'broken'), str(project), str(source.parent)],
+                                    capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+
+    def test_import_rejects_subagent_symlink(self):
+        with tempfile.TemporaryDirectory() as raw:
+            tmp = Path(raw)
+            source = tmp / 'source/project'
+            source.mkdir(parents=True)
+            session = str(uuid.uuid4())
+            (source / (session + '.jsonl')).write_text(json.dumps(dict(type='assistant', cwd='/project')) + '\n')
+            outside = tmp / 'outside'
+            outside.mkdir()
+            (outside / 'fake-credential').write_text('must stay outside')
+            for ancestor in (False, True):
+                with self.subTest(session_dir_symlink=ancestor):
+                    associated = source / session
+                    if ancestor:
+                        associated.symlink_to(outside, target_is_directory=True)
+                    else:
+                        associated.mkdir()
+                        (associated / 'subagents').symlink_to(outside, target_is_directory=True)
+                    stage = tmp / ('stage-' + str(ancestor))
+                    result = subprocess.run(['python3', str(ROOT / 'session-import.py'), '--prepare',
+                                             str(stage), '/project', str(source.parent)], capture_output=True)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertFalse(any(p.name == 'fake-credential' for p in stage.rglob('*')))
+                    if ancestor:
+                        associated.unlink()
+                    else:
+                        (associated / 'subagents').unlink()
+                        associated.rmdir()
+
+
+if __name__ == '__main__':
+    unittest.main()
