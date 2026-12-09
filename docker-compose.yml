@@ -1,0 +1,62 @@
+name: claude-box
+services:
+  vpn-gateway:
+    build:
+      context: .
+      dockerfile: Dockerfile.gateway
+    cap_drop: [ALL]
+    cap_add: [NET_ADMIN, SETUID, SETGID, SETPCAP, CHOWN, NET_BIND_SERVICE, KILL]
+    devices: [/dev/net/tun:/dev/net/tun]
+    security_opt: [no-new-privileges:true]
+    environment:
+      SOCKS5_HOST: ${SOCKS5_HOST:?Set SOCKS5_HOST to an IPv4 address}
+      SOCKS5_PORT: ${SOCKS5_PORT:?Set SOCKS5_PORT}
+      SOCKS5_USER: ${SOCKS5_USER:?Set SOCKS5_USER}
+      SOCKS5_PASS: ${SOCKS5_PASS:?Set SOCKS5_PASS}
+      TZ: ${TZ:-Europe/Amsterdam}
+    volumes:
+      - ./resolv.conf:/etc/resolv.conf:ro
+      - /usr/share/zoneinfo/${TZ:-Europe/Amsterdam}:/etc/localtime:ro
+    tmpfs: [/run, /tmp]
+    read_only: true
+    sysctls:
+      net.ipv4.ip_unprivileged_port_start: 1024
+      net.ipv6.conf.all.disable_ipv6: 1
+      net.ipv6.conf.default.disable_ipv6: 1
+    healthcheck:
+      test: [CMD-SHELL, 'kill -0 $$(cat /run/tunnel.pid) $$(cat /run/dns.pid) && dig +time=2 +tries=1 @127.0.0.1 api.anthropic.com A | grep -q "status: NOERROR"']
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+  claude-cli:
+    build:
+      context: .
+      dockerfile: Dockerfile.claude
+      args:
+        HOST_UID: ${HOST_UID:-1000}
+        HOST_GID: ${HOST_GID:-1000}
+    network_mode: service:vpn-gateway
+    depends_on:
+      vpn-gateway:
+        condition: service_healthy
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    init: true
+    environment:
+      TZ: ${TZ:-Europe/Amsterdam}
+      CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1'
+      DISABLE_TELEMETRY: '1'
+      DISABLE_ERROR_REPORTING: '1'
+      DISABLE_AUTOUPDATER: '1'
+    volumes:
+      - type: bind
+        source: ${WORKSPACE_DIR:-.}
+        target: /workspace
+      - claude-home:/home/claude
+      - ./resolv.conf:/etc/resolv.conf:ro
+      - /usr/share/zoneinfo/${TZ:-Europe/Amsterdam}:/etc/localtime:ro
+    stdin_open: true
+    tty: true
+volumes:
+  claude-home:

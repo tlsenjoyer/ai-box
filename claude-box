@@ -1,0 +1,14 @@
+#!/bin/bash
+set -euo pipefail
+infra=$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")
+export WORKSPACE_DIR="$PWD"
+env_file=${CLAUDE_BOX_ENV:-${XDG_CONFIG_HOME:-$HOME/.config}/claude-box/.env}
+if [[ ! -f "$env_file" ]]; then
+    printf 'Create the configuration at %s from %s/.env.example\n' "$env_file" "$infra" >&2
+    exit 1
+fi
+compose=(docker compose --project-directory "$infra" --env-file "$env_file" -f "$infra/docker-compose.yml" -p "${CLAUDE_BOX_NAME:-claude-box}")
+"${compose[@]}" config --quiet
+"${compose[@]}" build
+"${compose[@]}" up -d --wait vpn-gateway
+exec "${compose[@]}" run --rm --no-deps claude-cli claude "$@"

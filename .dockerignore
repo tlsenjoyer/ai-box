@@ -1,0 +1,7 @@
+*
+!Dockerfile.claude
+!Dockerfile.gateway
+!entrypoint.sh
+!claude-entrypoint.sh
+!gateway-config.py
+!unbound.conf

@@ -1,0 +1,6 @@
+.env
+.env.*
+!.env.example
+*.pcap
+*.pcapng
+__pycache__/

@@ -1,0 +1,59 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+python3 /usr/local/bin/gateway-config.py
+read -r proxy_ip proxy_port < /run/proxy-address
+docker_subnet=$(ip -o -4 addr show dev eth0 | awk 'NR==1 {print $4}' | python3 -c 'import ipaddress,sys; print(ipaddress.ip_interface(sys.stdin.read().strip()).network)')
+# A single nft transaction replaces rules without an unprotected interval.
+nft list table inet claude_guard >/dev/null 2>&1 || nft add table inet claude_guard
+nft -f - <<RULES
+flush table inet claude_guard
+add chain inet claude_guard output { type filter hook output priority -310; policy drop; }
+add chain inet claude_guard input { type filter hook input priority -310; policy drop; }
+add chain inet claude_guard forward { type filter hook forward priority -310; policy drop; }
+add rule inet claude_guard output meta nfproto ipv6 counter drop
+add rule inet claude_guard output oifname "lo" ip daddr 127.0.0.1 udp dport 53 accept
+add rule inet claude_guard output oifname "lo" ip daddr 127.0.0.1 tcp dport 53 accept
+add rule inet claude_guard output oifname "lo" ip saddr 127.0.0.1 ip daddr 127.0.0.1 udp sport 53 accept
+add rule inet claude_guard output oifname "lo" ip saddr 127.0.0.1 ip daddr 127.0.0.1 tcp sport 53 accept
+add rule inet claude_guard output meta skuid 65532 oifname "eth0" ip daddr $proxy_ip tcp dport $proxy_port counter accept
+add rule inet claude_guard output ip daddr $proxy_ip counter drop
+add rule inet claude_guard output ip daddr $docker_subnet counter drop
+add rule inet claude_guard output ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.0.0.0/24, 192.168.0.0/16, 198.18.0.0/15, 224.0.0.0/4, 240.0.0.0/4 } counter drop
+add rule inet claude_guard output tcp dport 53 counter drop
+add rule inet claude_guard output oifname "tun0" meta l4proto tcp counter accept
+add rule inet claude_guard output counter drop
+add rule inet claude_guard input meta nfproto ipv6 counter drop
+add rule inet claude_guard input iifname "lo" ip saddr 127.0.0.1 accept
+add rule inet claude_guard input iifname "eth0" ip saddr $proxy_ip tcp sport $proxy_port accept
+add rule inet claude_guard input iifname "tun0" meta l4proto tcp accept
+add rule inet claude_guard input counter drop
+RULES
+# Keep the original route across process restarts; only the proxy uses eth0.
+router=$(ip -4 route show default dev eth0 | awk 'NR==1 {print $3}')
+test -n "$router"
+ip route replace "$proxy_ip/32" via "$router" dev eth0
+ip link show tun0 >/dev/null 2>&1 || ip tuntap add dev tun0 mode tun user 65532
+ip address replace 198.18.0.1/15 dev tun0
+ip link set tun0 up
+ip route replace default dev tun0 metric 1
+# Raise Docker's default route metric, keeping it solely for restart discovery.
+ip route del default via "$router" dev eth0 2>/dev/null || true
+ip route replace default via "$router" dev eth0 metric 100
+cleanup() {
+    trap - EXIT TERM INT
+    kill "${tunnel_pid:-}" "${dns_pid:-}" 2>/dev/null || true
+    wait 2>/dev/null || true
+    # Never remove the firewall or routes on exit.
+}
+trap cleanup EXIT
+trap 'exit 143' TERM INT
+setpriv --reuid=65532 --regid=65532 --clear-groups --bounding-set=-all \
+    tun2socks -config /run/tunnel.yaml >/dev/null 2>&1 &
+tunnel_pid=$!
+unbound -d -c /etc/unbound/claude.conf &
+dns_pid=$!
+printf '%s\n' "$tunnel_pid" > /run/tunnel.pid
+printf '%s\n' "$dns_pid" > /run/dns.pid
+wait -n "$tunnel_pid" "$dns_pid" || true
+exit 1
