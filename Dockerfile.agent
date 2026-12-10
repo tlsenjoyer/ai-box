@@ -11,6 +11,13 @@ FROM node:22-bookworm-slim
 ARG HOST_UID=1000
 ARG HOST_GID=1000
 ARG CLAUDE_VERSION=2.1.337
+# Antigravity CLI. The official installer (antigravity.google/cli/install.sh) always takes the newest release and
+# has no version switch, so the same release archive it would download is pinned here by URL and SHA-512.
+# To update: take `version`, `url` and `sha512` from
+# https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_amd64.json
+ARG AGY_VERSION=1.5.28
+ARG AGY_URL=https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.28-5974023193100288/linux-x64/cli_linux_x64.tar.gz
+ARG AGY_SHA512=011437903a2f6ecd91e7ad84730a8601429ae143efdbd3ffe1878147674bd5d083a692d6af5324dd85bb81806d7e78deacf0b97b2cb24e5a75711699597ebc11
 RUN apt-get update && apt-get install -y --no-install-recommends git curl ripgrep fd-find python3 ca-certificates dnsutils locales locales-all tzdata \
     tree universal-ctags jq pandoc sqlite3 httpie wget lynx w3m netcat-openbsd socat \
     gh build-essential python3-pip bubblewrap tmux expect shellcheck poppler-utils \
@@ -49,6 +56,18 @@ RUN export HOME=/opt/claude PATH=/opt/claude/.local/bin:$PATH \
 ENV PATH=/opt/claude/.local/bin:$PATH
 ENV LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 BROWSER=/usr/bin/true
 USER root
+# Installed outside the profile's home volume, so a rebuild really updates it.
+RUN test "$(uname -m)" = x86_64 \
+    && mkdir -p /opt/agy && cd /opt/agy \
+    && curl -fsSL --retry 3 -o /tmp/agy.tar.gz "$AGY_URL" \
+    && echo "$AGY_SHA512  /tmp/agy.tar.gz" | sha512sum -c - \
+    && tar -xzf /tmp/agy.tar.gz -C /opt/agy && rm /tmp/agy.tar.gz \
+    && mv /opt/agy/antigravity /opt/agy/agy && chmod 755 /opt/agy/agy \
+    && ln -s /opt/agy/agy /usr/local/bin/agy \
+    && test "$(agy --version)" = "$AGY_VERSION"
+# No self-update (updates happen by rebuilding) and the login token goes to a file in the profile's home volume
+# instead of a keyring that does not exist here.
+ENV AGY_CLI_DISABLE_AUTO_UPDATE=true AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1
 COPY session-import.py /usr/local/lib/ai-box/session-import.py
 COPY host-bridge.py /usr/local/lib/ai-box/host-bridge.py
 RUN chmod +x /usr/local/lib/ai-box/host-bridge.py \

@@ -310,7 +310,7 @@ def launch(name, rest):
     for key in ('SOCKS5_RESOLVED_IP', 'SOCKS5_BOOTSTRAP_IP'):
         env.pop(key, None)  # only a fresh resolution may set the proxy address
     for setting in profiles.settings(name):
-        env[setting.key] = values.get(setting.key) or profiles.default_for(setting, agent) or ''
+        env[setting.key] = profiles.effective(setting, values, agent)
     project = env['COMPOSE_PROJECT']
     env['AGENT'] = agent
     env['WORKSPACE_DIR'], env['PROJECTS_DIR'] = workspace, projects_dir
@@ -326,6 +326,7 @@ def launch(name, rest):
         die('BOX_HOSTNAME must be a valid hostname')
     try:
         profiles.check_host_ports(env['HOST_PORTS'])
+        profiles.check_blocked_domains(env['BLOCKED_DOMAINS'])
     except ValueError as error:
         die(f'{error} (in {profile_file})')
 

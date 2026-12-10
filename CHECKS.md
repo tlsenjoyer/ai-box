@@ -62,8 +62,20 @@
 | `DEV_PORTS` отклоняется с указанием замены; `HOST_PORTS` проверяется и передаётся шлюзу; launcher не добавляет публикацию портов в Compose | PASS | `tests/launcher.py`, `tests/check.py` (разбор `HOST_PORTS`); в `docker-compose.yml` нет `ports:` |
 | Доступность проброса из LAN-машины | NOT RUN | LAN-машина не использовалась; проверено только, что слушатель хоста привязан к `127.0.0.1` |
 | Проброс на Windows `localhost` из браузера Windows/Orca | NOT RUN | Нужен Windows-хост; на WSL2 это штатный localhost forwarding |
+| Блокировка доменов: домен и поддомены получают REFUSED, другие имена и «соседний» домен — нет, пустой список ничего не блокирует | PASS | `tests/blocked.sh` в образе шлюза (настоящий Unbound) |
+| `BLOCKED_DOMAINS`: проверка значения (без внедрения конфигурации Unbound), умолчание для `agy`, пустое для Claude Code, явный пустой отключает, видно в шаблоне | PASS | `tests/check.py`, `tests/launcher.py`; действие самого отказа проверено отдельной строкой выше |
+| Профиль `agy` запускает `agy` и передаёт ему аргументы; импорт сессий для него отклоняется с ошибкой | PASS | `tests/launcher.py` (поддельный `docker`) |
+| У Antigravity CLI те же доступы к проектам, SSH, Docker и Orca, что у Claude Code | NOT RUN | Оба агента запускаются одним сервисом `agent` и одним образом (mounts, SSH, Docker CLI, `orca`, `host-connect` общие); отдельной проверки сеанса `agy` с этими доступами не было |
+| Antigravity CLI 1.5.28: архив релиза совпал с SHA-512 из официального манифеста, бинарник запускается (`--version`), без входа обращается к `play.googleapis.com` | PASS | Разовая проверка вне репозитория: архив распакован в отдельный каталог и запущен в Docker-сети без выхода наружу с журналом DNS. Имена `AGY_CLI_DISABLE_AUTO_UPDATE` и `AGY_CLI_FORCE_FILE_TOKEN_STORAGE` найдены в бинарнике; значения взяты из официальной страницы поиска неисправностей и отчётов сторонних проектов |
+| Блок установки Antigravity CLI из `Dockerfile.agent` в урезанном образе (проверки выполнены от непривилегированного пользователя, сборка — от root): SHA-512 проверен при сборке, `agy --version` равна закреплённой, бинарник в `/opt/agy` вне home и недоступен на запись, автообновление выключено, файловое хранение токена включено; неверная контрольная сумма ломает сборку | PASS | Разовая проверка: блок и проверки из `tests/installed.sh` взяты из репозитория и выполнены в образе `debian:bookworm-slim` |
+| Полная сборка образа агента и весь `tests/installed.sh` (команды, Claude/ClawGod, Java, Go) после добавления Antigravity CLI | NOT RUN | На этом хосте нет места: сборка остановилась с `no space left on device` при установке пакетов (диск 24 ГБ, свободно около 3 ГБ после очистки кеша сборки) |
+| Адрес приёма ошибок Sentry | NOT RUN | В бинарнике нет статического DSN, до входа обращения к Sentry нет; блокируется зона `sentry.io` без подтверждения наблюдением |
+| Вход по ссылке и коду, сохранение токена в файле между запусками, ручное отключение телеметрии | NOT RUN | Нужен реальный аккаунт Google; в разовой проверке без входа CLI напечатал ссылку авторизации и предложил вставить код, дальше проверка не шла |
+| Установка официальным `install.sh` | SKIP | Скрипт не умеет фиксировать версию; образ ставит тот же архив релиза, зафиксированный URL и SHA-512 |
 
 ## Повторение офлайн сетевых проверок
+
+Не запускайте `resolve.sh` сразу после `firewall.sh`: Docker повторно выдаёт тот же адрес, и запоздалый ответ `1.1.1.1` на положительный контроль предыдущего контейнера порождает одиночный RST, который `resolve.sh` честно считает пакетом (воспроизведено; отдельно или после другого теста проходит).
 
 Проверки шлюза для проброса (служебный порт только для хоста, порты хоста закрыты по умолчанию) выполняет `python3 tests/ports.py` в настоящем контейнере шлюза, а не в offline-скриптах образа. Автопроброс и доступ к хосту проверяет `python3 tests/ports.py` (реальный Docker, образ `ai-box-vpn-gateway` пересобирается тестом).
 
@@ -78,6 +90,9 @@ docker run --rm --cap-drop ALL --cap-add NET_ADMIN --cap-add CHOWN \
 docker run --rm --cap-drop ALL --cap-add NET_ADMIN --cap-add CHOWN \
   --cap-add SETUID --cap-add SETGID --cap-add SETPCAP --entrypoint bash \
   -v "$PWD/tests/country.sh:/test:ro" ai-box-vpn-gateway /test
+docker run --rm --cap-drop ALL --cap-add NET_ADMIN --cap-add CHOWN \
+  --cap-add SETUID --cap-add SETGID --cap-add SETPCAP --entrypoint bash \
+  -v "$PWD/tests/blocked.sh:/test:ro" ai-box-vpn-gateway /test
 docker run --rm --read-only --cap-drop ALL --cap-add NET_ADMIN --cap-add MKNOD \
   --cap-add SETUID --cap-add SETGID --cap-add SETPCAP --cap-add CHOWN \
   --cap-add NET_BIND_SERVICE --cap-add KILL --device-cgroup-rule 'c 10:200 rwm' \

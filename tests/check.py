@@ -55,9 +55,20 @@ class Checks(unittest.TestCase):
         self.assertEqual(module.host_ports({}), [])
         self.assertEqual(module.host_ports({'HOST_PORTS': ''}), [])
         self.assertEqual(module.host_ports({'HOST_PORTS': '5432, 8080,5432'}), [5432, 8080])
-        for bad in ('0', '65536', 'abc', '80,,81', '\u00b2', '-1', '80;81'):
+        for bad in ('0', '65536', 'abc', '80 81', '80,,81', '\u00b2', '-1', '80;81'):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 module.host_ports({'HOST_PORTS': bad})
+
+    def test_blocked_domains_setting(self):
+        self.assertEqual(module.blocked_domains({}), [])
+        self.assertEqual(module.blocked_domains({'BLOCKED_DOMAINS': ''}), [])
+        self.assertEqual(module.blocked_domains({'BLOCKED_DOMAINS': 'Play.GoogleAPIs.com, sentry.io.,sentry.io'}),
+                         ['play.googleapis.com', 'sentry.io'])
+        for bad in ('.', 'a..b', '-a.com', 'a-.com', 'a b.com', 'a.com,,b.com', 'x"y.com', 'x\ny.com',
+                    'a.com\nserver: do-daemonize: yes', '\u043f\u0440\u0438\u043c\u0435\u0440.\u0440\u0444', 'a' * 64 + '.com',
+                    'a/b.com', 'a;b.com'):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                module.blocked_domains({'BLOCKED_DOMAINS': bad})
 
     def test_gateway_requires_resolved_address(self):
         result = subprocess.run(['python3', str(ROOT / 'gateway-config.py')], capture_output=True, text=True,

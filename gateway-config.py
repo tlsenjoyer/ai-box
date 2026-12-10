@@ -3,6 +3,7 @@
 import ipaddress
 import json
 import os
+import re
 from pathlib import Path
 from urllib.parse import quote, unquote, urlsplit
 
@@ -69,16 +70,42 @@ def config(env):
     return host, port, 'socks5://' + quote(user, safe='') + ':' + quote(password, safe='') + f'@{host}:{port}'
 
 
+def _csv(raw):
+    """Items of a comma-separated setting; blanks around items are dropped, empty items are kept so they fail."""
+    raw = (raw or '').strip()
+    return [part.strip() for part in raw.split(',')] if raw else []
+
+
 def host_ports(env):
     """TCP ports of the docker-bridge host address that the profile may reach (default: none)."""
-    raw = (env.get('HOST_PORTS') or '').replace(' ', '')
     ports = []
-    for item in raw.split(',') if raw else []:
+    for item in _csv(env.get('HOST_PORTS')):
         if not (item.isascii() and item.isdigit() and 1 <= int(item) <= 65535):
             raise ValueError('HOST_PORTS must list TCP ports 1..65535')
         if int(item) not in ports:
             ports.append(int(item))
     return ports
+
+
+DOMAIN_LABEL = r'[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?'
+DOMAIN_RE = re.compile(rf'{DOMAIN_LABEL}(\.{DOMAIN_LABEL})*')
+
+
+def blocked_domains(env):
+    """Domains (and their subdomains) the resolver must refuse; ASCII hostnames only, so the value can
+    never inject resolver configuration."""
+    domains = []
+    for item in _csv(env.get('BLOCKED_DOMAINS')):
+        domain = item.lower().removesuffix('.')
+        if not (len(domain) <= 253 and DOMAIN_RE.fullmatch(domain)):
+            raise ValueError('BLOCKED_DOMAINS must list ASCII domain names')
+        if domain not in domains:
+            domains.append(domain)
+    return domains
+
+
+def unbound_refusals(domains):
+    return ''.join(f'local-zone: "{domain}." always_refuse\n' for domain in domains)
 
 
 def main():
@@ -93,6 +120,11 @@ def main():
     except ValueError as error:
         raise SystemExit(str(error)) from None
     Path('/run/host-ports').write_text(', '.join(map(str, ports)))
+    try:
+        domains = blocked_domains(os.environ)
+    except ValueError as error:
+        raise SystemExit(str(error)) from None
+    Path('/run/blocked-domains.conf').write_text('server:\n' + unbound_refusals(domains) if domains else '')
     Path('/run/proxy-address').write_text(f'{host} {port}\n')
     path = Path('/run/tunnel.yaml')
     path.unlink(missing_ok=True)

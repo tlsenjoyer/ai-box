@@ -8,16 +8,20 @@ import os
 import re
 from pathlib import Path
 
+# Clearcut logging endpoint (play.googleapis.com/log) and the Sentry zone linked into the binary.
+AGY_BLOCKED_DOMAINS = 'play.googleapis.com,sentry.io'
 AGENTS = {'claude': 'Claude Code', 'agy': 'Antigravity CLI'}
 # Lowercase only: the name becomes part of a Compose project name, which must be lowercase.
 NAME_RE = re.compile(r'^[a-z0-9][a-z0-9-]*$')
 
 
 class Setting:
-    def __init__(self, key, doc, default=None, required=False, agents=None, value=None):
+    def __init__(self, key, doc, default=None, required=False, value=None, agent_defaults=None,
+                 empty_is_value=False):
         self.key, self.doc, self.default, self.required = key, doc, default, required
-        self.agents = agents  # None means every agent
         self.value = value    # uncommented value written into a new profile
+        self.agent_defaults = agent_defaults or {}  # per-agent default overriding `default`
+        self.empty_is_value = empty_is_value  # an explicit empty value in the profile is kept, not defaulted
 
 
 def settings(name='NAME'):
@@ -42,13 +46,23 @@ def settings(name='NAME'):
         Setting('HOST_SSH_DIR', 'Host SSH directory mounted for the agent.', default='~/.ssh'),
         Setting('COMPOSE_PROJECT', 'Compose project name; set an old name to reuse its volumes.',
                 default=f'ai-box-{name}'),
+        Setting('BLOCKED_DOMAINS', 'Comma-separated domains (with subdomains) the gateway resolver refuses, e.g. analytics. '
+                'An empty value switches the list off.', default='', empty_is_value=True,
+                agent_defaults={'agy': AGY_BLOCKED_DOMAINS}),
         Setting('HOST_PORTS', 'Comma-separated TCP ports of the host (docker-bridge address) the agent may reach.',
                 default=''),
     ]
 
 
 def default_for(setting, agent):
-    return setting.default
+    return setting.agent_defaults.get(agent, setting.default)
+
+
+def effective(setting, values, agent):
+    """Value the launcher exports for a setting of this profile."""
+    if setting.empty_is_value and setting.key in values:
+        return values[setting.key]
+    return values.get(setting.key) or default_for(setting, agent) or ''
 
 
 def template(name, agent):
@@ -130,6 +144,11 @@ def proxy_key(values):
         return (str(host).lower(), str(port), user, password)
     parts = tuple(values.get(k, '') for k in ('SOCKS5_HOST', 'SOCKS5_PORT', 'SOCKS5_USER', 'SOCKS5_PASS'))
     return (parts[0].lower(), *parts[1:]) if any(parts) else ()
+
+
+def check_blocked_domains(raw):
+    """Raise ValueError unless `raw` is a valid BLOCKED_DOMAINS list (same rules as the gateway)."""
+    _gateway_config().blocked_domains({'BLOCKED_DOMAINS': raw})
 
 
 def check_host_ports(raw):

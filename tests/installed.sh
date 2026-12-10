@@ -27,4 +27,11 @@ func main(){fmt.Println("go-ok")}
 GO
 gofmt -w "$scratch/main.go"
 test "$(go run "$scratch/main.go")" = go-ok
-printf 'PASS: required commands, standard ClawGod/native Claude, UTF-8, nonroot Java/Go\n'
+# Antigravity CLI: pinned release outside the home volume, no self-update, file token storage.
+agy_path=$(command -v agy)
+[[ "$(readlink -f "$agy_path")" == /opt/agy/* ]]
+[[ "$(agy --version)" == "${EXPECTED_AGY_VERSION:-1.5.28}" ]]
+test "$AGY_CLI_DISABLE_AUTO_UPDATE" = true
+test "$AGY_CLI_FORCE_FILE_TOKEN_STORAGE" = 1
+test -z "$(find /opt/agy -writable -type f 2>/dev/null)"
+printf 'PASS: required commands, standard ClawGod/native Claude, pinned Antigravity CLI outside home, UTF-8, nonroot Java/Go\n'
