@@ -7,11 +7,13 @@ Prints the IPv4 address the gateway must be pinned to.
 import importlib.util
 import ipaddress
 import json
-import re
 import subprocess
 import sys
 from pathlib import Path
 from urllib.parse import urlencode
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import profiles  # noqa: E402
 
 STALE = ('SOCKS5_BOOTSTRAP_IP', 'SOCKS5_RESOLVED_IP')
 HINT = 'put the IP address directly in the SOCKS5_PROXY URI instead'
@@ -19,13 +21,8 @@ HINT = 'put the IP address directly in the SOCKS5_PROXY URI instead'
 
 def stale_settings(env_file):
     """Names of manual proxy-address settings that have a value in the env file."""
-    found = []
-    for line in Path(env_file).read_text().splitlines():
-        match = re.match(r'\s*(?:export\s+)?(' + '|'.join(STALE) + r')\s*=\s*(.*)', line)
-        # An unquoted value ends at a ' #' comment, as in Compose env files.
-        if match and re.split(r'(?:^|\s)#', match.group(2).strip(), maxsplit=1)[0].strip().strip('\'"'):
-            found.append(match.group(1))
-    return found
+    values = profiles.parse_env(Path(env_file).read_text())
+    return [key for key in STALE if values.get(key)]
 
 
 def lookup(hostname):

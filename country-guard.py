@@ -27,7 +27,7 @@ def nft(script):
 def main():
     expected = expected_country(os.environ.get('EXPECTED_EXIT_COUNTRY', ''))
     if not expected:
-        nft('add element inet claude_guard country_allowed { tcp }\n')
+        nft('add element inet ai_guard country_allowed { tcp }\n')
         while True:
             time.sleep(3600)
     config = Path('/run/country-curl.conf')
@@ -52,13 +52,13 @@ def main():
             except (subprocess.SubprocessError, ValueError, KeyError, UnicodeError):
                 country = None
             if country == expected:
-                nft('flush set inet claude_guard country_allowed\n'
-                    f'add element inet claude_guard country_allowed {{ tcp timeout {LIFETIME}s }}\n')
+                nft('flush set inet ai_guard country_allowed\n'
+                    f'add element inet ai_guard country_allowed {{ tcp timeout {LIFETIME}s }}\n')
                 deadline = time.monotonic() + LIFETIME
             elif country is not None:
                 deadline = 0
         if time.monotonic() >= deadline:
-            nft('flush set inet claude_guard country_allowed\n')
+            nft('flush set inet ai_guard country_allowed\n')
             # Terminate existing SOCKS transports as well as blocking future TUN packets.
             host, port = Path('/run/proxy-address').read_text().split()
             subprocess.run(['ss', '-K', 'dst', host, 'dport', '=', port],

@@ -1,7 +1,7 @@
-# Claude Code через SOCKS5
+# ai-box: изолированная среда для CLI-агентов
 
-Спецификация — [GitHub #1](https://github.com/tlsenjoyer/claude-box/issues/1).
-Два основных сервиса: `vpn-gateway` (tun2socks, Unbound, nftables) и непривилегированный `claude-cli` с общим network namespace. Дополнительный процесс на хосте обслуживает приватный Unix-сокет для SSH, IPv4 ping и CLI Windows Orca. Docker daemon хоста намеренно доступен. Это среда с контролем штатного сетевого маршрута Claude, а не защита хоста от агента.
+Спецификации — [GitHub #1](https://github.com/tlsenjoyer/ai-box/issues/1) и [#2](https://github.com/tlsenjoyer/ai-box/issues/2) (профили). Термины — в [GLOSSARY.md](GLOSSARY.md), решения об изоляции — ADR [0001](docs/adr/0001-host-integrations.md) и [0002](docs/adr/0002-profile-isolation.md).
+Два основных сервиса: `vpn-gateway` (tun2socks, Unbound, nftables) и непривилегированный `agent` с общим network namespace. Дополнительный процесс на хосте обслуживает приватный Unix-сокет для SSH, IPv4 ping и CLI Windows Orca. Docker daemon хоста намеренно доступен. Это среда с контролем штатного сетевого маршрута агента, а не защита хоста от агента.
 
 ## Установка и запуск
 
@@ -9,25 +9,69 @@
 
 ```bash
 test -r /sys/class/misc/tun/dev
-docker version
-docker compose version
-mkdir -p "$HOME/.config/claude-box"
-chmod 700 "$HOME/.config/claude-box"
-cp .env.example "$HOME/.config/claude-box/.env"
-chmod 600 "$HOME/.config/claude-box/.env"
-# Заполните .env, затем добавьте каталог этого репозитория в PATH.
+docker version && docker compose version
+# Добавьте каталог этого репозитория в PATH, затем:
+ai-box --new work claude      # создаёт профиль из шаблона и открывает его в $VISUAL/$EDITOR
 cd "$HOME/dev/мой-проект"
-claude-box auth login
-claude-box
+ai-box work auth login
+ai-box work                   # Claude Code; без аргументов `ai-box` показывает список профилей
 ```
 
-Launcher находит инфраструктуру через свой реальный путь, включая symlink. Текущий проект и согласованное дерево `~/dev` монтируются по исходным абсолютным путям, UID/GID и группа Docker определяются автоматически. `PROJECTS_DIR` и `HOST_SSH_DIR` можно экспортировать в shell перед запуском. Домашний каталог целиком и его родители запрещены как mounts проектов. Каталог `~/.ssh` должен существовать: он подключается для чтения и записи, без копирования ключей. Это намеренный доступ к хостовым настройкам и known_hosts.
+Launcher находит инфраструктуру через свой реальный путь, включая symlink. Рабочий проект и доступные проекты профиля монтируются по исходным абсолютным путям, UID/GID и группа Docker определяются автоматически. Домашний каталог целиком и его родители запрещены как mounts. Каталог SSH (`HOST_SSH_DIR`, по умолчанию `~/.ssh`) должен существовать: он подключается для чтения и записи, без копирования ключей. Это намеренный доступ к хостовым настройкам и known_hosts.
 
-`CLAUDE_BOX_ENV` выбирает другой env-файл; `CLAUDE_BOX_NAME` меняет имя Compose-проекта/volumes. Не используйте `set -x` и `docker compose config` без `--quiet`: конфигурация содержит реквизиты. Launcher читает JSON конфигурации через pipe, не печатает его и сохраняет во временный файл только публикации портов.
+Не используйте `set -x` и `docker compose config` без `--quiet`: конфигурация содержит реквизиты. Launcher читает JSON конфигурации через pipe и не печатает его.
+
+## Профили
+
+**Профиль** — один аккаунт одного агента (`claude` — Claude Code, `agy` — Antigravity CLI): свой шлюз и SOCKS5, регион, состояние агента (home volume с авторизацией, историей и идентификатором устройства, который создаёт сам агент), постоянный hostname и свой кеш mise. Профиль — один файл `~/.config/ai-box/profiles/ИМЯ.env` (`XDG_CONFIG_HOME` учитывается), права 600 в каталоге 700. Каждый профиль — отдельный Compose-проект `ai-box-ИМЯ`; образы общие.
+
+```bash
+ai-box --new ИМЯ claude|agy   # имя: строчная латиница, цифры, «-», не с дефиса (имя входит в имя Compose-проекта, которое должно быть строчным); существующий профиль не перезаписывается
+ai-box                         # список профилей (имя, агент, страна выхода); без терминала — печать списка и код ≠ 0
+ai-box ИМЯ [АРГУМЕНТЫ…]        # остальные аргументы получает агент профиля
+```
+
+Список отсортирован по алфавиту, выделен первый профиль. Клавиши: стрелки, `Ctrl+P`/`Ctrl+N`, `k`/`j` — перемещение; Enter — запуск; `Esc`, `q`, `Ctrl+C` — отмена без запуска. Без профилей `ai-box` подсказывает команду создания.
+
+Шаблон перечисляет **все** настройки; настройки со значением по умолчанию закомментированы и показывают его, так что раскомментированная строка — это сделанный вами выбор. Обязательны только `AGENT` и `PROJECTS_DIR` (в шаблоне `~/dev`; значения по умолчанию в коде нет, ведущий `~/` раскрывается launcher’ом, весь домашний каталог и его родители запрещены); без них запуск отклоняется с названием настройки.
+
+| Ключ | Назначение |
+|---|---|
+| `AGENT`, `PROJECTS_DIR` | обязательные: агент и доступный ему каталог проектов (можно ограничить одним проектом) |
+| `SOCKS5_PROXY` | SOCKS5 профиля (см. ниже); старые `SOCKS5_HOST/PORT/USER/PASS` работают при пустом `SOCKS5_PROXY` |
+| `EXPECTED_EXIT_COUNTRY`, `TZ`, `BOX_LOCALE` | согласованные страна выхода, часовой пояс и локаль профиля |
+| `BOX_HOSTNAME` | hostname; по умолчанию `desktop-XXXXXXX` создаётся при первом запуске и хранится в `~/.local/state/ai-box/profiles/ИМЯ/hostname`, не в env-файле; оба сервиса профиля получают его |
+| `GIT_NAME`, `GIT_EMAIL` | git-идентичность профиля; без них используется идентичность хоста |
+| `ALLOW_SHARED_PROXY` | `1` разрешает тот же SOCKS5, что у другого профиля того же агента |
+| `HOST_SSH_DIR` | каталог SSH хоста |
+| `COMPOSE_PROJECT` | имя Compose-проекта (по умолчанию `ai-box-ИМЯ`) |
+| `DEV_PORTS` | временный список портов разработки (заменяется автопробросом) |
+
+**Общий прокси.** Перед запуском полная строка SOCKS5 профиля сравнивается с профилями **того же агента**; совпадение запрещает запуск (сообщение называет другой профиль, но не реквизиты), если не задан `ALLOW_SHARED_PROXY=1`. Профили разных агентов могут делить прокси без настройки. Сравнивается строка как записана: один и тот же прокси в форме URI и в старой split-форме, или по имени и по IP, считается разным — следите за этим сами.
+
+## Перенос с claude-box
+
+Старые имена в коде не поддерживаются (прежние `claude-box`, `CLAUDE_BOX_ENV`, `CLAUDE_BOX_NAME`, `CLAUDE_BOX_ORCA` и `~/.config/claude-box/.env` больше не читаются; вместо `CLAUDE_BOX_ORCA` — `AI_BOX_ORCA`). Однократно:
+
+```bash
+ai-box --new main claude
+# В открывшемся файле: перенесите SOCKS5_*, EXPECTED_EXIT_COUNTRY, TZ, BOX_LOCALE из ~/.config/claude-box/.env,
+# а PROJECTS_DIR задайте явно (раньше был ~/dev). Чтобы сохранить авторизацию и сессии Claude Code,
+# привяжите прежние volumes (claude-box_claude-home и claude-box_mise-data) к профилю:
+COMPOSE_PROJECT=claude-box
+```
+
+`DEV_PORTS` и `SOCKS5_BOOTSTRAP_IP` переносить не нужно (последний теперь ошибка). Переименование каталога рабочей копии и путей доверенных проектов в инструментах хоста выполняется вручную. Старый env-файл и прежний symlink `claude-box` в `PATH` удалите после проверки. Состояние агента (home volume) Claude Code и его device ID при этом сохраняются: это тот же аккаунт на том же «устройстве», не новый профиль.
+
+## Пределы изоляции профилей
+
+Профили разделяют не всё: на одной машине они делят **железо, ядро WSL**, аппаратные и системные отпечатки, и — если вы не сузили `PROJECTS_DIR` — **каталог проектов** (общие файлы, git-история, `node_modules`). Docker и WSL не маскируются (ADR 0002): Claude Code отправляет признак контейнера только в отключённую у нас телеметрию. Общими остаются образы и версии агентов. Подключённый SSH-каталог (`HOST_SSH_DIR`) и Docker хоста тоже доступны всем профилям; для изоляции ключей задайте разные `HOST_SSH_DIR`.
+
+**Не включайте Remote Control Claude Code в профилях**: он отправляет имя машины, путь и репозиторий на серверы Anthropic и связывает сеансы с устройством.
 
 ## Прокси, DNS и страна
 
-В `.env` задайте один из вариантов, заключив значение в одинарные кавычки при наличии `$` или `#`:
+В профиле задайте один из вариантов, заключив значение в одинарные кавычки при наличии `$` или `#`:
 
 ```dotenv
 SOCKS5_PROXY='socks5://username:password@203.0.113.1:1080'
@@ -35,7 +79,6 @@ SOCKS5_PROXY='socks5://username:password@203.0.113.1:1080'
 EXPECTED_EXIT_COUNTRY=NL
 TZ=Europe/Amsterdam
 BOX_LOCALE=en_US.UTF-8
-DEV_PORTS=3000,5173,8000
 ```
 
 Специальные символы URI кодируйте percent-encoding. Старые `SOCKS5_HOST/PORT/USER/PASS` поддерживаются, когда `SOCKS5_PROXY` пуст (там допустим только IPv4).
@@ -78,21 +121,21 @@ mise exec -- java -version
 ./gradlew test  # Gradle через wrapper проекта
 ```
 
-Системные locale/timezone настраиваются для обоих сервисов. Встроенный браузер не устанавливается. `BROWSER=true` и заглушки `xdg-open` отключают автооткрытие OAuth: скопируйте ссылку в свой внешний антидетект-браузер и верните код в CLI. Профиль браузера проект не меняет. `claude-box auth status` проверяет авторизацию.
+Системные locale/timezone настраиваются для обоих сервисов. Встроенный браузер не устанавливается. `BROWSER=true` и заглушки `xdg-open` отключают автооткрытие OAuth: скопируйте ссылку в свой внешний антидетект-браузер и верните код в CLI. Профиль браузера проект не меняет. `ai-box ИМЯ auth status` проверяет авторизацию.
 
-Home volume сохраняет `.claude`, `.claude.json`, device ID, отдельную авторизацию `gh` и кеши. Хостовые Claude/GitHub credentials и credential helpers не монтируются. Git name/email берутся из текущих настроек пользователя; токены не копируются. Для отдельного входа GitHub запустите shell контейнера административной командой ниже и выполните `gh auth login --with-token` с вводом токена через stdin. Не передавайте токен в argv.
+Состояние агента (home volume) сохраняет `.claude`, `.claude.json`, device ID, отдельную авторизацию `gh` и кеши. Хостовые Claude/GitHub credentials и credential helpers не монтируются. Git name/email берутся из `GIT_NAME`/`GIT_EMAIL` профиля, а без них — из текущих настроек пользователя на хосте; токены не копируются. Для отдельного входа GitHub запустите shell контейнера административной командой ниже и выполните `gh auth login --with-token` с вводом токена через stdin. Не передавайте токен в argv.
 
 ## Windows Orca и старые сессии
 
-Команда `orca` в контейнере обращается к **Windows CLI** через хостовый Unix-сокет. Единственная установленная Orca обнаруживается в `/mnt/c/Users/*/AppData/Local/Programs/orca/resources/bin/orca.exe`; при нескольких установках экспортируйте `CLAUDE_BOX_ORCA` с точным Linux-путём к exe перед запуском. WSL interop должен работать на хосте. Никаких HTTP-мостов, новых LAN-портов и копий метаданных Orca не создаётся; используются штатные CLI и авторизация работающей Windows Orca.
+Команда `orca` в контейнере обращается к **Windows CLI** через хостовый Unix-сокет. Единственная установленная Orca обнаруживается в `/mnt/c/Users/*/AppData/Local/Programs/orca/resources/bin/orca.exe`; при нескольких установках экспортируйте `AI_BOX_ORCA` с точным Linux-путём к exe перед запуском. WSL interop должен работать на хосте. Никаких HTTP-мостов, новых LAN-портов и копий метаданных Orca не создаётся; используются штатные CLI и авторизация работающей Windows Orca.
 
 Для диагностики в контейнере: `orca status --json`, `orca tab list --json`. Для существующего проекта можно вызвать `orca tab create --worktree path:/home/user/dev/проект --url about:blank`: Linux-селекторы `path:` и аргумент `repo add --path` переводятся в Windows/UNC через хостовый `wslpath`. Новый проект сначала зарегистрируйте штатной командой `orca repo add --path /home/user/dev/проект`; существующие записи не заменяются. Для команд конкретной страницы всегда используйте `--page` из списка. Это обращение к существующей Orca, не запуск второго браузера. Настройки языка/часового пояса браузера не меняются.
 
 ```bash
 cd "$HOME/dev/проект"
-claude-box --import-sessions --resume UUID
+ai-box ИМЯ --import-sessions --resume UUID
 # Далее достаточно:
-claude-box --resume UUID
+ai-box ИМЯ --resume UUID
 ```
 
 Явный `--import-sessions` ищет transcripts текущего проекта в Linux `~/.claude/projects` и Windows `.claude/projects`, без выбора внутренних каталогов Orca. На хосте ничего не изменяется. UNC-пути WSL в полях cwd сопоставляются с Linux-путями. Переносятся JSONL, данные subagents и file-history, без файлов авторизации. Незавершённый JSONL и неоднозначный источник отклоняются. Полный bundle сначала копируется в volume, transcript публикуется последним; повторение не перезаписывает существующее продолжение. Оригинальная история остаётся исходной; дальше работайте с этой сессией в контейнере, двусторонней синхронизации нет.
@@ -101,31 +144,30 @@ claude-box --resume UUID
 
 ## Внешние MCP
 
-Инструменты не содержат готовых подключений или токенов. Каждый MCP настраивается отдельно внутри сохраняемого home, например через `claude-box mcp add --transport http NAME https://YOUR-MCP-ENDPOINT`. Для stdio-сервера используйте его документированную команду и пакет; не устанавливайте случайный пакет с похожим названием.
+Инструменты не содержат готовых подключений или токенов. Каждый MCP настраивается отдельно внутри сохраняемого home, например через `ai-box ИМЯ mcp add --transport http NAME https://YOUR-MCP-ENDPOINT`. Для stdio-сервера используйте его документированную команду и пакет; не устанавливайте случайный пакет с похожим названием.
 
-Для Remnawave нужны отдельно адрес MCP-сервера/команда его запуска, адрес панели и API-токен из вашей панели. Следуйте документации выбранного MCP-сервера: panel API не является автоматически MCP endpoint. Храните реквизиты вне подключённых проектов, не в Git и не в отчётах. Проверьте подключение через `claude-box mcp list` и безопасную read-only операцию. HTTP-трафик MCP внутри среды идёт через SOCKS5; удалённый MCP-сервис делает свои запросы из своей сети.
+Для Remnawave нужны отдельно адрес MCP-сервера/команда его запуска, адрес панели и API-токен из вашей панели. Следуйте документации выбранного MCP-сервера: panel API не является автоматически MCP endpoint. Храните реквизиты вне подключённых проектов, не в Git и не в отчётах. Проверьте подключение через `ai-box ИМЯ mcp list` и безопасную read-only операцию. HTTP-трафик MCP внутри среды идёт через SOCKS5; удалённый MCP-сервис делает свои запросы из своей сети.
 
 ## Остановка и восстановление
 
-Закройте сеанс. Для команд Compose из каталога инфраструктуры:
+Закройте сеанс. Остановить шлюз и сеть профиля (его Compose-проект `ai-box-ИМЯ` или `COMPOSE_PROJECT`):
 
 ```bash
-export WORKSPACE_DIR="$PWD" HOST_BRIDGE_DIR=/tmp
-C=(docker compose --env-file "$HOME/.config/claude-box/.env" -f "$PWD/docker-compose.yml" -p "${CLAUDE_BOX_NAME:-claude-box}")
-"${C[@]}" down
+ai-box --down ИМЯ                           # volumes сохраняются
 # Для shell в работающем сеансе из другого терминала:
-docker ps --filter label=com.docker.compose.service=claude-cli
+docker ps --filter label=com.docker.compose.project=ai-box-ИМЯ --filter label=com.docker.compose.service=agent
 docker exec -it CONTAINER_ID bash
 ```
 
-`down` сохраняет named volumes. `down --volumes` намеренно удаляет авторизацию, продолженные сессии и mise: для обычной остановки его применять нельзя. После смены UID/GID требуется явный перенос владельца volumes. Секреты в volumes доступны администратору Docker. При резервном копировании остановите сеансы и сохраните оба volumes средствами Docker.
+`down --volumes` намеренно удаляет авторизацию, продолженные сессии и mise профиля: для обычной остановки его применять нельзя. После смены UID/GID требуется явный перенос владельца volumes. Секреты в volumes доступны администратору Docker. При резервном копировании остановите сеансы и сохраните volumes средствами Docker.
 
 ## Проверки
 
 ```bash
 python3 tests/check.py
 python3 tests/integrations.py
-bash -n entrypoint.sh claude-box claude-entrypoint.sh tests/*.sh
+bash -n entrypoint.sh agent-entrypoint.sh tests/*.sh
+python3 tests/launcher.py
 docker run --rm --read-only --cap-drop ALL --cap-add NET_ADMIN --cap-add MKNOD \
   --cap-add SETUID --cap-add SETGID --cap-add SETPCAP --cap-add CHOWN \
   --cap-add NET_BIND_SERVICE --cap-add KILL --device-cgroup-rule 'c 10:200 rwm' \
@@ -133,7 +175,7 @@ docker run --rm --read-only --cap-drop ALL --cap-add NET_ADMIN --cap-add MKNOD \
   --sysctl net.ipv6.conf.all.disable_ipv6=1 \
   --sysctl net.ipv6.conf.default.disable_ipv6=1 \
   --sysctl net.ipv4.ip_unprivileged_port_start=1024 \
-  --entrypoint bash -v "$PWD/tests/tun.sh:/test:ro" claude-box-vpn-gateway /test
+  --entrypoint bash -v "$PWD/tests/tun.sh:/test:ro" ai-box-vpn-gateway /test
 ```
 
 Установку полного CLI отдельно проверяет `tests/installed.sh`; сетевые проверки `tests/firewall.sh`, `tests/country.sh` и `tests/tun.sh` требуют Docker и выполняются отдельно. Файловые/сетевые интеграционные проверки не запускаются при обычном старте и не создают пробные файлы в проектах. Результаты и оставшаяся реальная приёмка — [CHECKS.md](CHECKS.md). Сборка образа не означает завершённую сетевую приёмку.

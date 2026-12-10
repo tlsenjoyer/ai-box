@@ -4,8 +4,8 @@
 
 | Сценарий | Результат | Доказательство / ограничение |
 |---|---|---|
-| Python и shell syntax | PASS | `py_compile`, `bash -n`, ShellCheck `-S warning` по launcher, entrypoints и shell tests |
-| Контракты конфигурации/launcher/environment | PASS | `tests/check.py`: URI, шлюз не разрешает имя, country validation, argv/exit, очистка environment |
+| Python и shell syntax | PASS | `py_compile` по Python-файлам и `bash -n` по entrypoints и shell tests; ShellCheck не установлен на этом хосте — NOT RUN |
+| Контракты конфигурации/environment | PASS | `tests/check.py`: URI, шлюз не разрешает имя, country validation, очистка environment (launcher — `tests/launcher.py`) |
 | Локальный транспорт хостовых команд | PASS | Фикстура Unix-сокета: stdin/stdout/stderr, exit 37; это не сетевая приёмка SSH |
 | Импорт сессий | PASS | Фикстуры prepare/install, subagents, повторный запуск сохраняет продолжение и оригинал, оборванный JSONL отклоняется |
 | Закрытая политика firewall | PASS | В отдельном gateway namespace без TUN: прямые TCP/UDP/Docker DNS заблокированы; вырос drop counter, capture на eth0 = 0, drops = 0; повторная установка правил проходит |
@@ -30,19 +30,40 @@
 | Реальное продолжение прежней сессии из Orca | NOT RUN | Метаданные исходных JSONL 2.1.202 изучены без публикации разговоров; реальное продолжение требует OAuth и проверки целевой версии |
 | MCP, в том числе Remnawave | NOT RUN | Отдельный MCP endpoint/команда и реквизиты не предоставлены |
 
+## Приёмка #2 — профили `ai-box`
+
+Реальные аккаунты, SOCKS5 и OAuth не использовались; значения в тестах — документационные (`203.0.113.0/24`, `proxy.example`).
+
+| Сценарий | Результат | Доказательство / ограничение |
+|---|---|---|
+| Переименование: команда, каталог настроек, переменные, имена в образах/Compose | PASS | `tests/launcher.py` запускает `ai-box` с поддельным `docker`; `tests/check.py` вызывает настоящий `docker compose config` (образы общие у разных проектов); `tests/firewall.sh`, `resolve.sh`, `country.sh`, `tun.sh` прошли в образе шлюза с таблицей `ai_guard`. Сборка рабочего образа после переименования — NOT RUN |
+| Создание профиля: шаблон, права 600/700, редактор, отказ при существующем имени, недопустимые имена (в т.ч. заглавные) и агент | PASS | `tests/launcher.py` (`--new`) |
+| Обязательные `AGENT`/`PROJECTS_DIR`, раскрытие `~/`, запрет домашнего каталога и его родителей | PASS | `tests/launcher.py`; сообщение называет настройку |
+| Общий прокси: запрет в одном агенте, разрешение разным агентам и по `ALLOW_SHARED_PROXY`, без вывода реквизитов | PASS | `tests/launcher.py` |
+| Постоянный, различный и переопределяемый hostname | PASS | `tests/launcher.py` (значение, передаваемое Compose; файл состояния вне env-файла) |
+| Наследование hostname агентским контейнером при `network_mode: service:` | PASS | Реальный Docker 29.10.1: контейнер с `--network container:…` получил hostname целевого контейнера |
+| Git-идентичность профиля приоритетнее хостовой | PASS | `tests/launcher.py` |
+| Передача аргументов агенту, отказ импорта сессий для Antigravity CLI | PASS | `tests/launcher.py` |
+| Список без TTY и подсказка без профилей | PASS | `tests/launcher.py` |
+| Интерактивный выбор: порядок, выделение, три набора клавиш, Enter, отмена, закрытие терминала, неизвестные escape-последовательности | PASS | `tests/launcher.py` под псевдотерминалом |
+| Launcher передаёт `COMPOSE_PROJECT` как имя Compose-проекта | PASS | `tests/launcher.py` |
+| `ai-box --down ИМЯ` останавливает проект профиля без `--volumes`; обнаружение общего SOCKS5 для URI и старых полей `SOCKS5_*` | PASS | `tests/launcher.py`; реальный `down` несуществующего проекта вернул 0 |
+| Реальное подключение существующих volumes `claude-box_*` через `COMPOSE_PROJECT=claude-box` | NOT RUN | Старых volumes на этом хосте нет |
+| Сохранение авторизации и сессий после переименования | NOT RUN | Нужны реальный аккаунт и прежние volumes |
+
 ## Повторение офлайн сетевых проверок
 
 ```bash
-docker build -f Dockerfile.gateway -t claude-box-vpn-gateway .
+docker build -f Dockerfile.gateway -t ai-box-vpn-gateway .
 docker run --rm --cap-drop ALL --cap-add NET_ADMIN --cap-add CHOWN \
   --cap-add NET_RAW --cap-add SETUID --cap-add SETGID --entrypoint bash \
-  -v "$PWD/tests/firewall.sh:/test:ro" claude-box-vpn-gateway /test
+  -v "$PWD/tests/firewall.sh:/test:ro" ai-box-vpn-gateway /test
 docker run --rm --cap-drop ALL --cap-add NET_ADMIN --cap-add CHOWN \
   --cap-add NET_RAW --cap-add SETUID --cap-add SETGID --entrypoint bash \
-  -v "$PWD/tests/resolve.sh:/test:ro" claude-box-vpn-gateway /test
+  -v "$PWD/tests/resolve.sh:/test:ro" ai-box-vpn-gateway /test
 docker run --rm --cap-drop ALL --cap-add NET_ADMIN --cap-add CHOWN \
   --cap-add SETUID --cap-add SETGID --cap-add SETPCAP --entrypoint bash \
-  -v "$PWD/tests/country.sh:/test:ro" claude-box-vpn-gateway /test
+  -v "$PWD/tests/country.sh:/test:ro" ai-box-vpn-gateway /test
 docker run --rm --read-only --cap-drop ALL --cap-add NET_ADMIN --cap-add MKNOD \
   --cap-add SETUID --cap-add SETGID --cap-add SETPCAP --cap-add CHOWN \
   --cap-add NET_BIND_SERVICE --cap-add KILL --device-cgroup-rule 'c 10:200 rwm' \
@@ -50,7 +71,7 @@ docker run --rm --read-only --cap-drop ALL --cap-add NET_ADMIN --cap-add MKNOD \
   --sysctl net.ipv6.conf.all.disable_ipv6=1 \
   --sysctl net.ipv6.conf.default.disable_ipv6=1 \
   --sysctl net.ipv4.ip_unprivileged_port_start=1024 \
-  --entrypoint bash -v "$PWD/tests/tun.sh:/test:ro" claude-box-vpn-gateway /test
+  --entrypoint bash -v "$PWD/tests/tun.sh:/test:ro" ai-box-vpn-gateway /test
 ```
 
 Country test использует только фиктивные ответы curl и проверяет реальный nft set, совпадение/несовпадение/восстановление и kernel expiry. Он не подтверждает геолокацию провайдера. NET_RAW выдаётся только тестовому tcpdump, не рабочим сервисам.

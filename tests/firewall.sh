@@ -5,7 +5,7 @@ export SOCKS5_HOST=203.0.113.1 SOCKS5_PORT=1080 SOCKS5_USER=test SOCKS5_PASS=tes
 sed '/# Keep the original route/,$d' /usr/local/bin/entrypoint.sh > /tmp/install-firewall
 bash /tmp/install-firewall
 # Prove the capture sees a permitted SYN before testing absence of traffic.
-nft insert rule inet claude_guard output meta skuid 65532 ip daddr 1.1.1.1 tcp dport 9 accept
+nft insert rule inet ai_guard output meta skuid 65532 ip daddr 1.1.1.1 tcp dport 9 accept
 timeout 3 tcpdump -Z root -p -n -l -i eth0 -Q out 'ip and dst host 1.1.1.1 and tcp dst port 9' > /tmp/positive-capture 2>/tmp/positive-stats &
 positive_pid=$!
 sleep 1
@@ -22,7 +22,7 @@ grep -q '1.1.1.1.9' /tmp/positive-capture
 grep -q '^0 packets dropped by kernel' /tmp/positive-stats
 # Reapply closes the test-only exception and validates the restart transaction.
 bash /tmp/install-firewall
-unbound-checkconf /etc/unbound/claude.conf
+unbound-checkconf /etc/unbound/gateway.conf
 # Capture only destination IP metadata, never SOCKS payload.
 timeout 8 tcpdump -Z root -p -n -l -i eth0 -Q out 'ip and dst host 1.1.1.1' > /tmp/capture 2>/tmp/capture-stats &
 capture_pid=$!
@@ -48,7 +48,7 @@ grep -q '^0 packets dropped by kernel' /tmp/capture-stats
 if grep -q '[^[:space:]]' /tmp/capture; then
     echo 'FAIL: captured direct traffic'; exit 1
 fi
-nft -j list chain inet claude_guard output | python3 -c '
+nft -j list chain inet ai_guard output | python3 -c '
 import json,sys
 rules=json.load(sys.stdin)["nftables"]
 assert any(any("drop" in e for e in r.get("rule",{}).get("expr",[])) and any(e.get("counter",{}).get("packets",0)>0 for e in r.get("rule",{}).get("expr",[])) for r in rules)

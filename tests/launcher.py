@@ -1,0 +1,506 @@
+#!/usr/bin/env python3
+"""Public-entry tests: run `ai-box` with a fake `docker` (and `curl`) in PATH."""
+import json
+import os
+from pathlib import Path
+import pty
+import select
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+WATCH = ['WORKSPACE_DIR', 'PROJECTS_DIR', 'SOCKS5_RESOLVED_IP', 'BOX_HOSTNAME', 'GIT_AUTHOR_NAME',
+         'GIT_AUTHOR_EMAIL', 'GIT_COMMITTER_NAME', 'GIT_COMMITTER_EMAIL', 'TZ', 'BOX_LOCALE',
+         'BLOCKED_DOMAINS', 'HOST_PORTS', 'AGENT', 'EXPECTED_EXIT_COUNTRY', 'HOST_SSH_DIR']
+FAKE_DOCKER = '''#!/usr/bin/env python3
+import json, os, sys
+argv = sys.argv[1:]
+record = {'argv': argv, 'env': {k: os.environ.get(k) for k in %r}}
+with open(os.environ['CALLS'], 'a') as f:
+    f.write(json.dumps(record) + '\\n')
+if 'config' in argv and '--format' in argv:
+    env = {}
+    for line in open(argv[argv.index('--env-file') + 1]):
+        if '=' in line and not line.lstrip().startswith('#'):
+            key, value = line.split('=', 1)
+            env[key.strip()] = value.strip().strip("'")
+    if os.environ.get('FAKE_PROXY'):
+        env['SOCKS5_PROXY'] = os.environ['FAKE_PROXY']
+    print(json.dumps({'services': {'vpn-gateway': {'environment': env}}}))
+if 'ps' in argv: print('gateway-id')
+if 'inspect' in argv: print(os.environ.get('FAKE_INSPECT', ''))
+sys.exit(37 if 'run' in argv else 0)
+''' % (WATCH,)
+
+
+class Launcher(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory(prefix='ai box ')
+        self.addCleanup(self.dir.cleanup)
+        self.tmp = Path(self.dir.name)
+        self.home = self.tmp / 'home'
+        (self.home / '.ssh').mkdir(parents=True)
+        (self.home / 'dev').mkdir()
+        (self.home / 'work').mkdir()
+        self.bin = self.tmp / 'bin'
+        self.bin.mkdir()
+        (self.bin / 'docker').write_text(FAKE_DOCKER)
+        (self.bin / 'curl').write_text('#!/bin/sh\ntouch "$CALLS.lookup"\nprintf "%s" "$FAKE_DOH"\n')
+        (self.bin / 'editor').write_text('#!/bin/sh\nprintf "%s\\n" "$1" > "$CALLS.editor"\n')
+        for tool in self.bin.iterdir():
+            tool.chmod(0o755)
+        (self.tmp / 'gitconfig').write_text('[user]\n\tname = Host Person\n\temail = host@example.com\n')
+        self.cwd = self.home / 'work'
+        link = self.tmp / 'ai box link'
+        link.symlink_to(ROOT / 'ai-box')
+        self.link = link
+        self.calls = self.tmp / 'calls'
+        self.config = self.tmp / 'config'
+        self.state = self.tmp / 'state'
+        self.profiles = self.config / 'ai-box' / 'profiles'
+
+    def profile(self, name, agent='claude', proxy='socks5://u:p@203.0.113.1:1080', **extra):
+        self.profiles.mkdir(parents=True, exist_ok=True)
+        values = {'AGENT': agent, 'PROJECTS_DIR': '~/dev', 'SOCKS5_PROXY': f"'{proxy}'", **extra}
+        values = {k: v for k, v in values.items() if v is not None}
+        path = self.profiles / f'{name}.env'
+        path.write_text(''.join(f'{k}={v}\n' for k, v in values.items()))
+        return path
+
+    def env(self, **extra):
+        return {**os.environ, 'PATH': f'{self.bin}:{os.environ["PATH"]}', 'HOME': str(self.home),
+                'XDG_CONFIG_HOME': str(self.config), 'XDG_STATE_HOME': str(self.state),
+                'GIT_CONFIG_GLOBAL': str(self.tmp / 'gitconfig'), 'DOCKER_GID': '1000',
+                'CALLS': str(self.calls), 'EDITOR': str(self.bin / 'editor'), 'VISUAL': '',
+                'FAKE_DOH': '', **extra}
+
+    def run_box(self, *args, **extra):
+        self.calls.unlink(missing_ok=True)
+        (self.tmp / 'calls.lookup').unlink(missing_ok=True)
+        result = subprocess.run([str(self.link), *args], cwd=self.cwd, env=self.env(**extra),
+                                capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=60)
+        calls = ([json.loads(line) for line in self.calls.read_text().splitlines()]
+                 if self.calls.exists() else [])
+        return result, calls
+
+    def final_run(self, calls):
+        runs = [c for c in calls if 'run' in c['argv']]
+        return runs[-1] if runs else None
+
+    # --- stopping ------------------------------------------------------------
+    def test_down_stops_the_profile_project_without_other_settings(self):
+        self.profile('work', COMPOSE_PROJECT='custom-proj')
+        result, calls = self.run_box('--down', 'work')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        downs = [c for c in calls if 'down' in c['argv']]
+        self.assertEqual(len(downs), 1)
+        argv = downs[0]['argv']
+        self.assertEqual(argv[argv.index('-p') + 1], 'custom-proj')
+        self.assertNotIn('--volumes', argv)
+        self.assertNotIn('-v', argv)
+        self.assertFalse([c for c in calls if 'run' in c['argv'] or 'up' in c['argv']])
+
+    def test_down_unknown_profile_fails(self):
+        result, calls = self.run_box('--down', 'nope')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('not found', result.stderr)
+        self.assertEqual(calls, [])
+
+    # --- creating profiles -------------------------------------------------
+    def test_new_profile_from_template(self):
+        result, _ = self.run_box('--new', 'work', 'claude')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        path = self.profiles / 'work.env'
+        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(self.profiles.stat().st_mode), 0o700)
+        text = path.read_text()
+        self.assertIn('\nAGENT=claude\n', '\n' + text)
+        self.assertIn('\nPROJECTS_DIR=~/dev\n', '\n' + text)
+        # Defaults are visible but commented out.
+        self.assertIn('\n#TZ=Europe/Amsterdam\n', text)
+        self.assertIn('\n#BOX_LOCALE=en_US.UTF-8\n', text)
+        self.assertIn('\n#ALLOW_SHARED_PROXY=0\n', text)
+        self.assertEqual((self.tmp / 'calls.editor').read_text().strip(), str(path))
+
+    def test_new_agy_profile_template(self):
+        self.run_box('--new', 'agy1', 'agy')
+        text = (self.profiles / 'agy1.env').read_text()
+        self.assertIn('\nAGENT=agy\n', text)
+        self.assertNotIn('\nAGENT=claude\n', text)
+
+    def test_new_profile_refuses_overwrite_and_bad_names(self):
+        self.run_box('--new', 'work', 'claude')
+        path = self.profiles / 'work.env'
+        path.write_text('AGENT=claude\n# mine\n')
+        result, _ = self.run_box('--new', 'work', 'claude')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(path.read_text(), 'AGENT=claude\n# mine\n')
+        for name in ('-x', '--ports', 'a b', 'a/b', '.hidden', '', 'Work'):
+            with self.subTest(name=name):
+                result, _ = self.run_box('--new', name, 'claude')
+                self.assertNotEqual(result.returncode, 0)
+        result, _ = self.run_box('--new', 'other', 'gemini')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse((self.profiles / 'other.env').exists())
+
+    # --- launching ----------------------------------------------------------
+    def test_launch_passes_arguments_and_project_name(self):
+        self.profile('work')
+        result, calls = self.run_box('work', '-p', 'one argument with spaces')
+        self.assertEqual(result.returncode, 37, result.stderr)
+        run = self.final_run(calls)
+        self.assertEqual(run['argv'][-3:], ['claude', '-p', 'one argument with spaces'])
+        self.assertIn('ai-box-work', run['argv'])
+        self.assertEqual(run['env']['WORKSPACE_DIR'], str(self.cwd))
+        self.assertEqual(run['env']['AGENT'], 'claude')
+        self.assertIn(str(ROOT / 'docker-compose.yml'), run['argv'])
+
+    def test_compose_project_override_binds_old_volumes(self):
+        self.profile('work', COMPOSE_PROJECT='claude-box')
+        _, calls = self.run_box('work')
+        self.assertIn('claude-box', self.final_run(calls)['argv'])
+        self.assertNotIn('ai-box-work', self.final_run(calls)['argv'])
+
+    def test_required_settings(self):
+        for missing in ('AGENT', 'PROJECTS_DIR'):
+            with self.subTest(missing=missing):
+                self.profile('work', **{missing: None})
+                result, calls = self.run_box('work')
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(missing, result.stderr)
+                self.assertIsNone(self.final_run(calls))
+        self.profile('work', AGENT='gemini')
+        result, _ = self.run_box('work')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('AGENT', result.stderr)
+        result, _ = self.run_box('absent')
+        self.assertNotEqual(result.returncode, 0)
+
+    def test_projects_dir_expansion_and_home_guard(self):
+        self.profile('work')
+        _, calls = self.run_box('work')
+        self.assertEqual(self.final_run(calls)['env']['PROJECTS_DIR'], str(self.home / 'dev'))
+        for bad in ('~', str(self.home), str(self.home.parent), 'relative/dir'):
+            with self.subTest(bad=bad):
+                self.profile('work', PROJECTS_DIR=bad)
+                result, calls = self.run_box('work')
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIsNone(self.final_run(calls))
+
+    def test_shared_proxy_guard_sees_the_legacy_split_fields(self):
+        self.profile('one', proxy='socks5://u:p@203.0.113.1:1080')
+        self.profile('two', SOCKS5_PROXY=None, SOCKS5_HOST='203.0.113.1', SOCKS5_PORT='1080',
+                     SOCKS5_USER='u', SOCKS5_PASS='p')
+        result, calls = self.run_box('two')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('same SOCKS5 proxy', result.stderr)
+        self.assertNotIn('203.0.113.1', result.stderr)
+
+    def test_proxy_key_is_the_same_for_every_spelling_of_one_proxy(self):
+        sys.path.insert(0, str(ROOT))
+        import profiles
+        legacy = {'SOCKS5_HOST': 'Proxy.Example', 'SOCKS5_PORT': '1080', 'SOCKS5_USER': 'u', 'SOCKS5_PASS': 'p'}
+        for uri in ('socks5://u:p@proxy.example:1080', 'socks5://Proxy.Example:1080:u:p'):
+            with self.subTest(uri=uri):
+                self.assertEqual(profiles.proxy_key({'SOCKS5_PROXY': uri}), profiles.proxy_key(legacy))
+        self.assertNotEqual(profiles.proxy_key({'SOCKS5_PROXY': 'socks5://proxy.example:1081:u:p'}),
+                            profiles.proxy_key(legacy))
+        self.assertNotEqual(profiles.proxy_key({'SOCKS5_PROXY': 'junk'}), profiles.proxy_key({'SOCKS5_PROXY': 'junk2'}))
+
+    def test_shared_proxy_guard(self):
+        shared = 'socks5://u:topsecret@203.0.113.1:1080'
+        self.profile('one', proxy=shared)
+        self.profile('two', proxy=shared)
+        self.profile('other-agent', agent='agy', proxy=shared)
+        result, calls = self.run_box('two')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('one', result.stderr)
+        self.assertNotIn('topsecret', result.stdout + result.stderr)
+        self.assertNotIn('203.0.113.1', result.stdout + result.stderr)
+        self.assertIsNone(self.final_run(calls))
+        # A different agent may share the proxy without any setting.
+        result, calls = self.run_box('other-agent')
+        self.assertEqual(result.returncode, 37, result.stderr)
+        # Explicit opt-in allows the exception.
+        self.profile('two', proxy=shared, ALLOW_SHARED_PROXY='1')
+        result, calls = self.run_box('two')
+        self.assertEqual(result.returncode, 37, result.stderr)
+
+    def test_two_profiles_cannot_share_a_compose_project(self):
+        self.profile('one', COMPOSE_PROJECT='claude-box')
+        self.profile('two', proxy='socks5://u:p@203.0.113.2:1080', COMPOSE_PROJECT='claude-box')
+        result, calls = self.run_box('two')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('one', result.stderr)
+        self.assertIsNone(self.final_run(calls))
+        # The derived name of one profile cannot be claimed by another either.
+        self.profile('three', proxy='socks5://u:p@203.0.113.3:1080', COMPOSE_PROJECT='ai-box-one')
+        self.profile('one')
+        result, _ = self.run_box('three')
+        self.assertNotEqual(result.returncode, 0)
+
+    def test_unquoted_dollar_is_refused_without_echoing_the_value(self):
+        self.profile('work', proxy='socks5://u:pa$sword99@203.0.113.1:1080')
+        (self.profiles / 'work.env').write_text(
+            'AGENT=claude\nPROJECTS_DIR=~/dev\nSOCKS5_PROXY=socks5://u:pa$sword99@203.0.113.1:1080\n')
+        result, calls = self.run_box('work')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('SOCKS5_PROXY', result.stderr)
+        self.assertNotIn('sword99', result.stdout + result.stderr)
+        self.assertIsNone(self.final_run(calls))
+        # Single quotes are the documented safe form.
+        self.profile('work', proxy='socks5://u:pa$sword99@203.0.113.1:1080')
+        self.assertEqual(self.run_box('work')[0].returncode, 37)
+
+    def test_uppercase_profile_file_gets_a_naming_hint(self):
+        self.profile('work')
+        (self.profiles / 'Work.env').write_text((self.profiles / 'work.env').read_text())
+        result, _ = self.run_box('Work')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('lowercase', result.stderr)
+
+    def test_invalid_dev_ports_are_reported_not_crashed(self):
+        self.profile('work', DEV_PORTS='3000,\u00b2')
+        result, _ = self.run_box('work')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('DEV_PORTS', result.stderr)
+        self.assertNotIn('Traceback', result.stderr)
+
+    def test_hostname_is_persistent_distinct_and_overridable(self):
+        self.profile('one')
+        self.profile('two', proxy='socks5://u:p@203.0.113.2:1080')
+        self.profile('named', proxy='socks5://u:p@203.0.113.3:1080', BOX_HOSTNAME='my-pc')
+        first = self.final_run(self.run_box('one')[1])['env']['BOX_HOSTNAME']
+        self.assertRegex(first, r'^desktop-[a-z0-9]{6,}$')
+        self.assertEqual(self.final_run(self.run_box('one')[1])['env']['BOX_HOSTNAME'], first)
+        self.assertNotEqual(self.final_run(self.run_box('two')[1])['env']['BOX_HOSTNAME'], first)
+        self.assertEqual(self.final_run(self.run_box('named')[1])['env']['BOX_HOSTNAME'], 'my-pc')
+        self.assertNotIn(first, (self.profiles / 'one.env').read_text())
+
+    def test_damaged_hostname_state_is_regenerated(self):
+        self.profile('one')
+        state = self.state / 'ai-box' / 'profiles' / 'one'
+        state.mkdir(parents=True)
+        (state / 'hostname').write_text('\n')
+        hostname = self.final_run(self.run_box('one')[1])['env']['BOX_HOSTNAME']
+        self.assertRegex(hostname, r'^desktop-[a-z0-9]{6,}$')
+        self.assertEqual((state / 'hostname').read_text().strip(), hostname)
+
+    def test_git_identity_priority(self):
+        self.profile('plain')
+        env = self.final_run(self.run_box('plain')[1])['env']
+        self.assertEqual((env['GIT_AUTHOR_NAME'], env['GIT_AUTHOR_EMAIL']), ('Host Person', 'host@example.com'))
+        self.profile('own', proxy='socks5://u:p@203.0.113.2:1080', GIT_NAME="'Own Name'", GIT_EMAIL='own@example.com')
+        env = self.final_run(self.run_box('own')[1])['env']
+        self.assertEqual((env['GIT_AUTHOR_NAME'], env['GIT_AUTHOR_EMAIL']), ('Own Name', 'own@example.com'))
+        self.assertEqual((env['GIT_COMMITTER_NAME'], env['GIT_COMMITTER_EMAIL']), ('Own Name', 'own@example.com'))
+
+    def test_session_import_only_for_claude(self):
+        self.profile('agy1', agent='agy')
+        result, calls = self.run_box('agy1', '--import-sessions')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('Antigravity', result.stderr)
+        self.assertIsNone(self.final_run(calls))
+
+    # --- proxy name resolution through the public entry ---------------------
+    def test_proxy_name_resolution(self):
+        doh = '{"Answer":[{"type":5,"data":"alias.example"},{"type":1,"data":"203.0.113.9"},{"type":1,"data":"203.0.113.5"}]}'
+        self.profile('work', proxy='socks5://u:p@proxy.example:1080')
+        run = self.final_run(self.run_box('work', FAKE_DOH=doh)[1])
+        self.assertEqual(run['env']['SOCKS5_RESOLVED_IP'], '203.0.113.5')
+        run = self.final_run(self.run_box('work', FAKE_DOH=doh, FAKE_INSPECT='SOCKS5_RESOLVED_IP=203.0.113.9')[1])
+        self.assertEqual(run['env']['SOCKS5_RESOLVED_IP'], '203.0.113.9')
+        run = self.final_run(self.run_box('work', FAKE_DOH=doh, FAKE_INSPECT='SOCKS5_RESOLVED_IP=203.0.113.77')[1])
+        self.assertEqual(run['env']['SOCKS5_RESOLVED_IP'], '203.0.113.5')
+        run = self.final_run(self.run_box('work', FAKE_DOH=doh, SOCKS5_RESOLVED_IP='198.51.100.7',
+                                          SOCKS5_BOOTSTRAP_IP='198.51.100.8')[1])
+        self.assertEqual(run['env']['SOCKS5_RESOLVED_IP'], '203.0.113.5')
+
+    def test_stale_proxy_address_setting_is_rejected(self):
+        for key in ('SOCKS5_BOOTSTRAP_IP', 'SOCKS5_RESOLVED_IP'):
+            with self.subTest(key=key):
+                self.profile('work', **{key: '198.51.100.7'})
+                result, calls = self.run_box('work')
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(key, result.stderr)
+                self.assertIn('URI', result.stderr)
+                self.assertIsNone(self.final_run(calls))
+        self.profile('work', SOCKS5_BOOTSTRAP_IP='')
+        self.assertEqual(self.run_box('work')[0].returncode, 37)
+
+    def test_invalid_proxy_name_is_never_looked_up(self):
+        for proxy in ('socks5://u:p@bad_name!.example:1080', 'socks5://u:p@:1080'):
+            with self.subTest(proxy=proxy):
+                self.profile('work', proxy=proxy)
+                result, _ = self.run_box('work', FAKE_DOH='{"Answer":[{"type":1,"data":"203.0.113.5"}]}')
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse((self.tmp / 'calls.lookup').exists())
+
+    def test_unresolvable_proxy_name_stops_before_start(self):
+        self.profile('work', proxy='socks5://u:p@proxy.example:1080')
+        result, calls = self.run_box('work', FAKE_DOH='{"Answer":[]}')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(any('up' in c['argv'] or 'run' in c['argv'] for c in calls))
+
+    # --- listing -------------------------------------------------------------
+    def test_list_without_terminal(self):
+        self.profile('zeta', EXPECTED_EXIT_COUNTRY='NL')
+        self.profile('alpha', agent='agy', proxy='socks5://u:p@203.0.113.2:1080')
+        result, calls = self.run_box()
+        self.assertNotEqual(result.returncode, 0)
+        lines = [row.split() for row in result.stdout.splitlines() if row.strip()]
+        self.assertEqual([row[0] for row in lines], ['alpha', 'zeta'])
+        self.assertEqual(lines[0][1], 'agy')
+        self.assertEqual(lines[1][1:3], ['claude', 'NL'])
+        self.assertNotIn('203.0.113', result.stdout + result.stderr)
+        self.assertIsNone(self.final_run(calls))
+
+    def test_hint_without_profiles(self):
+        result, calls = self.run_box()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('--new', result.stdout + result.stderr)
+        self.assertEqual(calls, [])
+
+    # --- interactive selection ----------------------------------------------
+    def pick(self, keys):
+        """Drive the selector under a pseudo-terminal; return (screen, exit code, calls)."""
+        self.calls.unlink(missing_ok=True)
+        pid, fd = pty.fork()
+        if pid == 0:
+            os.chdir(self.cwd)
+            os.execve(str(self.link), [str(self.link)], self.env())
+        screen = b''
+
+        def read(until=None, wait=5):
+            nonlocal screen
+            deadline = time.time() + wait
+            while time.time() < deadline:
+                ready, _, _ = select.select([fd], [], [], 0.1)
+                if ready:
+                    try:
+                        data = os.read(fd, 65536)
+                    except OSError:
+                        return
+                    if not data:
+                        return
+                    screen += data
+                if until and until in screen:
+                    return
+        read(until=b'gamma')
+        initial = screen
+        for key in keys:
+            os.write(fd, key)
+            time.sleep(0.15)
+        read(wait=3)
+        _, status = os.waitpid(pid, 0)
+        calls = ([json.loads(line) for line in self.calls.read_text().splitlines()]
+                 if self.calls.exists() else [])
+        return initial, os.waitstatus_to_exitcode(status), calls
+
+    def selector_profiles(self):
+        self.profile('gamma', proxy='socks5://u:p@203.0.113.3:1080')
+        self.profile('alpha', EXPECTED_EXIT_COUNTRY='NL')
+        self.profile('beta', agent='agy', proxy='socks5://u:p@203.0.113.2:1080')
+
+    def test_selector_screen(self):
+        self.selector_profiles()
+        screen, code, calls = self.pick([b'q'])
+        text = screen.decode()
+        self.assertLess(text.index('alpha'), text.index('beta'))
+        self.assertLess(text.index('beta'), text.index('gamma'))
+        self.assertIn('agy', text)
+        self.assertIn('NL', text)
+        # The first profile is highlighted, and q starts nothing.
+        self.assertRegex(text, r'\x1b\[7m[^\n]*alpha')
+        self.assertNotRegex(text, r'\x1b\[7m[^\n]*beta')
+        self.assertIsNone(self.final_run(calls))
+
+    def test_selector_navigation(self):
+        self.selector_profiles()
+        cases = {
+            'arrows': ([b'\x1b[B', b'\x1b[B', b'\x1b[A', b'\r'], 'beta'),
+            'ctrl': ([b'\x0e', b'\x0e', b'\x10', b'\x0e', b'\r'], 'gamma'),
+            'vi': ([b'j', b'k', b'j', b'\r'], 'beta'),
+            'enter-first': ([b'\r'], 'alpha'),
+        }
+        for label, (keys, expected) in cases.items():
+            with self.subTest(label=label):
+                _, code, calls = self.pick(keys)
+                self.assertEqual(code, 37)
+                self.assertIn(f'ai-box-{expected}', self.final_run(calls)['argv'])
+
+    def test_selector_ends_when_terminal_closes(self):
+        self.selector_profiles()
+        pid, fd = pty.fork()
+        if pid == 0:
+            os.chdir(self.cwd)
+            os.execve(str(self.link), [str(self.link)], self.env())
+        time.sleep(1)
+        os.close(fd)
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            done, status = os.waitpid(pid, os.WNOHANG)
+            if done:
+                self.assertIsNone(self.final_run(self.read_calls()))
+                return
+            time.sleep(0.1)
+        os.kill(pid, 9)
+        os.waitpid(pid, 0)
+        self.fail('selector kept running after its terminal closed')
+
+    def read_calls(self):
+        return ([json.loads(line) for line in self.calls.read_text().splitlines()]
+                if self.calls.exists() else [])
+
+    def test_selector_ignores_unknown_escape_sequences(self):
+        self.selector_profiles()
+        _, code, calls = self.pick([b'\x1b[1;5A', b'\x1b[3~', b'\r'])
+        self.assertEqual(code, 37)
+        self.assertIn('ai-box-alpha', self.final_run(calls)['argv'])
+
+    def test_selector_scrolls_when_list_is_taller_than_terminal(self):
+        for index in range(8):
+            self.profile(f'p{index}', proxy=f'socks5://u:p@203.0.113.{index + 1}:1080')
+        self.calls.unlink(missing_ok=True)
+        pid, fd = pty.fork()
+        if pid == 0:
+            os.chdir(self.cwd)
+            os.execve(str(self.link), [str(self.link)], self.env(LINES='6', COLUMNS='60'))
+        screen = b''
+        deadline = time.time() + 5
+        while b'p0' not in screen and time.time() < deadline:
+            if select.select([fd], [], [], 0.1)[0]:
+                screen += os.read(fd, 65536)
+        for key in (b'k', b'\r'):   # wraps from the first to the last profile
+            os.write(fd, key)
+            time.sleep(0.2)
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            done, status = os.waitpid(pid, os.WNOHANG)
+            if done:
+                break
+            if select.select([fd], [], [], 0.1)[0]:
+                try:
+                    screen += os.read(fd, 65536)
+                except OSError:
+                    pass
+        self.assertIn('ai-box-p7', self.final_run(self.read_calls())['argv'])
+        # Never draws more rows than the terminal has: the frame stays within 6 lines.
+        self.assertNotIn(b'\x1b[8A', screen)
+        self.assertIn(b'\x1b[3A', screen)
+
+    def test_selector_cancel(self):
+        self.selector_profiles()
+        for label, key in (('esc', b'\x1b'), ('q', b'q'), ('ctrl-c', b'\x03')):
+            with self.subTest(label=label):
+                _, code, calls = self.pick([key])
+                self.assertNotEqual(code, 37)
+                self.assertIsNone(self.final_run(calls))
+
+
+if __name__ == '__main__':
+    unittest.main()

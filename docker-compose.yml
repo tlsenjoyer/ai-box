@@ -1,6 +1,8 @@
-name: claude-box
+name: ai-box
 services:
   vpn-gateway:
+    # Fixed image names: every profile (Compose project) shares the same images.
+    image: ai-box-vpn-gateway
     build:
       context: .
       dockerfile: Dockerfile.gateway
@@ -8,6 +10,8 @@ services:
     cap_add: [NET_ADMIN, MKNOD, SETUID, SETGID, SETPCAP, CHOWN, NET_BIND_SERVICE, KILL]
     device_cgroup_rules: ['c 10:200 rwm']
     security_opt: [no-new-privileges:true]
+    # Containers joined with network_mode: service: take over this hostname.
+    hostname: ${BOX_HOSTNAME:?Start using ai-box}
     environment:
       DEV_PORTS: ${DEV_PORTS:-3000,5173,8000}
       EXPECTED_EXIT_COUNTRY: ${EXPECTED_EXIT_COUNTRY:-}
@@ -17,12 +21,12 @@ services:
       SOCKS5_PORT: ${SOCKS5_PORT:-}
       SOCKS5_USER: ${SOCKS5_USER:-}
       SOCKS5_PASS: ${SOCKS5_PASS:-}
-      LANG: ${BOX_LOCALE:-en_US.UTF-8}
-      LC_ALL: ${BOX_LOCALE:-en_US.UTF-8}
-      TZ: ${TZ:-Europe/Amsterdam}
+      LANG: ${BOX_LOCALE:?Start using ai-box}
+      LC_ALL: ${BOX_LOCALE:?Start using ai-box}
+      TZ: ${TZ:?Start using ai-box}
     volumes:
       - ./resolv.conf:/etc/resolv.conf:ro
-      - /usr/share/zoneinfo/${TZ:-Europe/Amsterdam}:/etc/localtime:ro
+      - /usr/share/zoneinfo/${TZ:?Start using ai-box}:/etc/localtime:ro
     tmpfs: [/run, /tmp]
     read_only: true
     sysctls:
@@ -35,14 +39,15 @@ services:
       timeout: 5s
       retries: 3
       start_period: 10s
-  claude-cli:
+  agent:
+    image: ai-box-agent
     build:
       context: .
-      dockerfile: Dockerfile.claude
+      dockerfile: Dockerfile.agent
       args:
         HOST_UID: ${HOST_UID:-1000}
         HOST_GID: ${HOST_GID:-1000}
-    working_dir: ${WORKSPACE_DIR:-.}
+    working_dir: ${WORKSPACE_DIR:?Start using ai-box}
     group_add: ["${DOCKER_GID:-0}"]
     network_mode: service:vpn-gateway
     depends_on:
@@ -52,9 +57,9 @@ services:
     security_opt: [no-new-privileges:true]
     init: true
     environment:
-      LANG: ${BOX_LOCALE:-en_US.UTF-8}
-      LC_ALL: ${BOX_LOCALE:-en_US.UTF-8}
-      TZ: ${TZ:-Europe/Amsterdam}
+      LANG: ${BOX_LOCALE:?Start using ai-box}
+      LC_ALL: ${BOX_LOCALE:?Start using ai-box}
+      TZ: ${TZ:?Start using ai-box}
       CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1'
       DISABLE_TELEMETRY: '1'
       DISABLE_ERROR_REPORTING: '1'
@@ -65,22 +70,25 @@ services:
       DISABLE_AUTOUPDATER: '1'
     volumes:
       - type: bind
-        source: ${WORKSPACE_DIR:-.}
-        target: ${WORKSPACE_DIR:-.}
+        source: ${WORKSPACE_DIR:?Start using ai-box}
+        target: ${WORKSPACE_DIR:?Start using ai-box}
       - type: bind
-        source: ${PROJECTS_DIR:-${HOME}/dev}
-        target: ${PROJECTS_DIR:-${HOME}/dev}
+        source: ${PROJECTS_DIR:?Start using ai-box}
+        target: ${PROJECTS_DIR:?Start using ai-box}
       - type: bind
-        source: ${HOST_SSH_DIR:-${HOME}/.ssh}
+        source: ${HOST_SSH_DIR:?Start using ai-box}
         target: /home/claude/.ssh
-      - ${HOST_BRIDGE_DIR:?Start using claude-box}:/run/claude-box-host:ro
+      - ${HOST_BRIDGE_DIR:?Start using ai-box}:/run/ai-box-host:ro
       - /var/run/docker.sock:/var/run/docker.sock
       - claude-home:/home/claude
       - mise-data:/opt/mise
       - ./resolv.conf:/etc/resolv.conf:ro
-      - /usr/share/zoneinfo/${TZ:-Europe/Amsterdam}:/etc/localtime:ro
+      - /usr/share/zoneinfo/${TZ:?Start using ai-box}:/etc/localtime:ro
     stdin_open: true
     tty: true
 volumes:
+  # Legacy key names stay so COMPOSE_PROJECT=claude-box in a profile reuses the old
+  # claude-box_claude-home and claude-box_mise-data volumes. Each profile is its own
+  # Compose project, so each gets its own home and mise cache.
   claude-home:
   mise-data:

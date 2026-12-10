@@ -1,0 +1,374 @@
+#!/usr/bin/env python3
+"""ai-box: start one profile (one account of one agent) in its isolated environment."""
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import select
+import shlex
+import signal
+import string
+import subprocess
+import sys
+import tempfile
+import time
+
+INFRA = Path(os.path.realpath(__file__)).parent
+sys.path.insert(0, str(INFRA))
+import profiles  # noqa: E402
+
+HOSTNAME_RE = re.compile(r'[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?')
+AGENT_COMMAND = {'claude': 'claude', 'agy': 'agy'}
+USAGE = '''usage:
+  ai-box                       choose a profile from a list
+  ai-box PROFILE [ARGS...]     start the profile; ARGS go to its agent
+  ai-box PROFILE --import-sessions [ARGS...]   (Claude Code profiles only)
+  ai-box --new PROFILE AGENT   create a profile from the template (AGENT: claude or agy)
+  ai-box --down PROFILE        stop the profile's gateway and network; volumes are kept'''
+
+
+def die(message):
+    print(f'ai-box: {message}', file=sys.stderr)
+    raise SystemExit(1)
+
+
+def expand_path(raw, what):
+    """Expand a leading ~/ and require an absolute path."""
+    if raw == '~' or raw.startswith('~/'):
+        raw = str(Path.home()) + raw[1:]
+    if not os.path.isabs(raw):
+        die(f'{what} must be an absolute path or start with ~/')
+    return raw
+
+
+def check_not_home(path, what):
+    # Keep native paths for resumed sessions and Docker daemon bind mounts.
+    if Path.home().resolve().is_relative_to(Path(path).resolve()):
+        die(f'refusing to mount the home directory or its parent as {what}')
+
+
+# --- profile creation ---------------------------------------------------------
+def new_profile(name, agent):
+    if not profiles.NAME_RE.match(name):
+        die('profile names use latin letters, digits and "-" and cannot start with "-"')
+    if agent not in profiles.AGENTS:
+        die(f'unknown agent {agent!r}; use one of: {", ".join(profiles.AGENTS)}')
+    directory = profiles.profiles_dir()
+    directory.mkdir(parents=True, exist_ok=True)
+    for path in (directory.parent, directory):
+        path.chmod(0o700)
+    path = directory / f'{name}.env'
+    try:
+        descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        die(f'profile {name} already exists: {path}')
+    with os.fdopen(descriptor, 'w') as stream:
+        stream.write(profiles.template(name, agent))
+    command = os.environ.get('VISUAL') or os.environ.get('EDITOR') or 'vi'
+    # The variable may name an executable whose path has spaces, or hold a command with arguments.
+    editor = [command] if os.access(command, os.X_OK) and os.path.isfile(command) else shlex.split(command)
+    code = subprocess.run([*editor, str(path)]).returncode
+    if code:
+        print(f'ai-box: the editor exited with status {code}; the profile was created: {path}', file=sys.stderr)
+    return code
+
+
+# --- profile list and selector -------------------------------------------------
+def rows():
+    return [(name, values.get('AGENT', '?'), values.get('EXPECTED_EXIT_COUNTRY') or '-')
+            for name, values in profiles.load_all().items()]
+
+
+def format_rows(entries):
+    width = max(len(name) for name, _, _ in entries)
+    return [f'{name:<{width}}  {agent:<6}  {country}' for name, agent, country in entries]
+
+
+EOF_KEY = 'eof'
+
+
+def read_key(fd):
+    """One key: bytes for a plain key, 'up'/'down' for arrows, b'' for ignored sequences, EOF_KEY on hangup."""
+    try:
+        data = os.read(fd, 1)
+    except OSError:
+        return EOF_KEY
+    if not data:
+        return EOF_KEY
+    if data != b'\x1b':
+        return data
+    # A lone Escape cancels; arrow keys and other keys arrive as an escape sequence.
+    if not select.select([fd], [], [], 0.05)[0]:
+        return b'\x1b'
+    if os.read(fd, 1) not in (b'[', b'O'):
+        return b''
+    # Consume the whole sequence (parameters, then a final byte) so stray bytes are not read as keys.
+    sequence = b''
+    while select.select([fd], [], [], 0.05)[0]:
+        byte = os.read(fd, 1)
+        if not byte:
+            break
+        sequence += byte
+        if 0x40 <= byte[0] <= 0x7e:
+            break
+    return {b'A': 'up', b'B': 'down'}.get(sequence, b'')  # modified arrows (ESC[1;5A) are ignored
+
+
+def select_profile(entries):
+    import shutil
+    import termios
+    import tty
+    lines = format_rows(entries)
+    fd = sys.stdin.fileno()
+    saved = termios.tcgetattr(fd)
+    index = top = 0
+    out = sys.stdout
+    # Keep the whole frame (title + rows) within the terminal, scrolling when the list is taller.
+    visible = max(3, min(len(lines), shutil.get_terminal_size().lines - 3))
+
+    def draw(first):
+        nonlocal top
+        top = min(max(top, index - visible + 1), index) if index < top + visible else index - visible + 1
+        if not first:
+            out.write(f'\x1b[{visible}A')
+        for position in range(top, top + visible):
+            text = f'> {lines[position]}' if position == index else f'  {lines[position]}'
+            out.write('\x1b[2K\r' + (f'\x1b[7m{text}\x1b[0m' if position == index else text) + '\r\n')
+        out.flush()
+
+    try:
+        tty.setraw(fd)
+        out.write('Select a profile (arrows, Ctrl+P/Ctrl+N, j/k; Enter starts, Esc/q cancels)\r\n')
+        draw(True)
+        while True:
+            key = read_key(fd)
+            if key in ('up', b'\x10', b'k'):
+                index = (index - 1) % len(lines)
+            elif key in ('down', b'\x0e', b'j'):
+                index = (index + 1) % len(lines)
+            elif key in (b'\r', b'\n'):
+                return entries[index][0]
+            elif key in (b'\x1b', b'q', b'\x03', EOF_KEY):
+                return None
+            draw(False)
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, saved)
+        out.write('\r\n')
+        out.flush()
+
+
+def choose():
+    entries = rows()
+    if not entries:
+        die('no profiles yet; create one with: ai-box --new NAME claude  (or agy)')
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        print('\n'.join(format_rows(entries)))
+        print('ai-box: not a terminal; start a profile by name: ai-box PROFILE', file=sys.stderr)
+        raise SystemExit(1)
+    name = select_profile(entries)
+    if name is None:
+        raise SystemExit(1)
+    return launch(name, [])
+
+
+# --- launching -------------------------------------------------------------------
+def host_identity():
+    def git(key):
+        result = subprocess.run(['git', 'config', key], capture_output=True, text=True)
+        return result.stdout.strip() if result.returncode == 0 else ''
+    return git('user.name'), git('user.email')
+
+
+def persistent_hostname(name):
+    path = profiles.state_dir() / 'profiles' / name / 'hostname'
+    if path.exists() and HOSTNAME_RE.fullmatch(path.read_text().strip()):
+        return path.read_text().strip()
+    alphabet = string.ascii_lowercase + string.digits
+    hostname = 'desktop-' + ''.join(secrets.choice(alphabet) for _ in range(7))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    for directory in (path.parent, path.parent.parent, path.parent.parent.parent):
+        directory.chmod(0o700)
+    path.write_text(hostname + '\n')
+    return hostname
+
+
+def start_host_bridge(bridge_dir):
+    process = subprocess.Popen([sys.executable, str(INFRA / 'host-bridge.py'), '--serve',
+                                str(bridge_dir / 'control.sock')])
+    for _ in range(50):
+        if (bridge_dir / 'control.sock').is_socket():
+            return process
+        if process.poll() is not None:
+            break
+        time.sleep(0.1)
+    process.terminate()
+    die('host bridge did not start')
+
+
+def running_proxy_ip(compose, env):
+    """Address the already-running gateway is pinned to, if any (never printed)."""
+    ids = subprocess.run([*compose, 'ps', '-q', 'vpn-gateway'], capture_output=True, text=True, env=env).stdout.split()
+    if not ids:
+        return ''
+    inspect = subprocess.run(['docker', 'inspect', '--format', '{{range .Config.Env}}{{println .}}{{end}}', ids[0]],
+                             capture_output=True, text=True, env=env).stdout
+    for line in inspect.splitlines():
+        if line.startswith('SOCKS5_RESOLVED_IP='):
+            return line.split('=', 1)[1]
+    return ''
+
+
+def down(name):
+    everyone = profiles.load_all()
+    if name not in everyone:
+        die(f'profile {name} not found')
+    # Compose interpolates the whole file even for `down`, so required settings get placeholders.
+    env = dict(os.environ)
+    for key in re.findall(r'\$\{(\w+):\?', (INFRA / 'docker-compose.yml').read_text()):
+        env.setdefault(key, '/nonexistent' if key.endswith('_DIR') else 'unused')
+    project = profiles.project_of(name, everyone[name])
+    return subprocess.run(['docker', 'compose', '--project-directory', str(INFRA), '-f', str(INFRA / 'docker-compose.yml'),
+                           '-p', project, 'down'], env=env).returncode
+
+
+def launch(name, rest):
+    everyone = profiles.load_all()
+    profile_file = profiles.profiles_dir() / f'{name}.env'
+    if name not in everyone:
+        if profile_file.exists():
+            die(f'{profile_file} is ignored: profile names are lowercase latin letters, digits and "-"; rename the file')
+        die(f'profile {name} not found; create it with: ai-box --new {name} claude  (or agy)')
+    values = everyone[name]
+    dollars = profiles.unquoted_dollar_keys(profile_file.read_text())
+    if dollars:
+        die(f'{", ".join(dollars)} in {profile_file} contains $ outside single quotes; '
+            "Compose would interpolate it. Wrap the value in single quotes: KEY='value'")
+    agent = values.get('AGENT')
+    if not agent:
+        die(f'AGENT is not set in {profile_file}')
+    if agent not in profiles.AGENTS:
+        die(f'AGENT must be one of {", ".join(profiles.AGENTS)} in {profile_file}')
+    if not values.get('PROJECTS_DIR'):
+        die(f'PROJECTS_DIR is not set in {profile_file}')
+    projects_dir = expand_path(values['PROJECTS_DIR'], 'PROJECTS_DIR')
+    workspace = os.getcwd()
+    check_not_home(projects_dir, 'PROJECTS_DIR')
+    check_not_home(workspace, 'the working directory')
+    import_sessions = rest[:1] == ['--import-sessions']
+    if import_sessions:
+        rest = rest[1:]
+        if agent != 'claude':
+            die(f'session import is only supported for Claude Code profiles, not {profiles.AGENTS[agent]}')
+    clash = profiles.project_clash(name, values, everyone)
+    if clash:
+        die(f'profile {name} and profile {clash} would use the same Compose project, i.e. the same gateway and home; '
+            'give each its own COMPOSE_PROJECT')
+    if values.get('ALLOW_SHARED_PROXY') != '1':
+        peer = profiles.shared_proxy_peer(name, values, everyone)
+        if peer:
+            die(f'profile {name} uses the same SOCKS5 proxy as profile {peer} of the same agent; '
+                'give it its own proxy or set ALLOW_SHARED_PROXY=1 to allow it')
+
+    env = dict(os.environ)
+    for key in ('SOCKS5_RESOLVED_IP', 'SOCKS5_BOOTSTRAP_IP'):
+        env.pop(key, None)  # only a fresh resolution may set the proxy address
+    for setting in profiles.settings(name):
+        env[setting.key] = values.get(setting.key) or profiles.default_for(setting, agent) or ''
+    project = env['COMPOSE_PROJECT']
+    env['AGENT'] = agent
+    env['WORKSPACE_DIR'], env['PROJECTS_DIR'] = workspace, projects_dir
+    env['HOST_SSH_DIR'] = expand_path(env['HOST_SSH_DIR'], 'HOST_SSH_DIR')
+    env['HOST_UID'] = os.environ.get('HOST_UID', str(os.getuid()))
+    env['HOST_GID'] = os.environ.get('HOST_GID', str(os.getgid()))
+    env['DOCKER_GID'] = os.environ.get('DOCKER_GID') or str(os.stat('/var/run/docker.sock').st_gid)
+    host_name, host_email = host_identity()
+    author, email = values.get('GIT_NAME') or host_name, values.get('GIT_EMAIL') or host_email
+    env.update(GIT_AUTHOR_NAME=author, GIT_AUTHOR_EMAIL=email, GIT_COMMITTER_NAME=author, GIT_COMMITTER_EMAIL=email)
+    env['BOX_HOSTNAME'] = values.get('BOX_HOSTNAME') or persistent_hostname(name)
+    if not HOSTNAME_RE.fullmatch(env['BOX_HOSTNAME']):
+        die('BOX_HOSTNAME must be a valid hostname')
+    ports = [p for p in env['DEV_PORTS'].split(',') if p]
+    if not ports or not all(p.isascii() and p.isdigit() and 1024 <= int(p) <= 65535 for p in ports):
+        die('DEV_PORTS must contain unprivileged TCP ports')
+
+    bridge_dir = Path(tempfile.mkdtemp(prefix='ai-box-host.'))
+    env['HOST_BRIDGE_DIR'] = str(bridge_dir)
+    env.setdefault('AI_BOX_ORCA', '')
+    bridge = None
+
+    def cleanup():
+        if bridge:
+            bridge.terminate()
+            bridge.wait()
+        subprocess.run(['rm', '-rf', '--', str(bridge_dir)])
+    try:
+        bridge = start_host_bridge(bridge_dir)
+        import_args = []
+        if import_sessions:
+            sources = [str(Path.home() / '.claude' / 'projects')]
+            sources += [str(p) for p in sorted(Path('/mnt/c/Users').glob('*/.claude/projects')) if p.is_dir()]
+            subprocess.run([sys.executable, str(INFRA / 'session-import.py'), '--prepare',
+                            str(bridge_dir / 'sessions'), workspace, *sources], env=env, check=True)
+            import_args = ['-v', f'{bridge_dir}/sessions:/run/session-import:ro']
+        compose = ['docker', 'compose', '--project-directory', str(INFRA), '--env-file', str(profile_file),
+                   '-f', str(INFRA / 'docker-compose.yml'), '-p', project]
+
+        def run(args, **kwargs):
+            return subprocess.run([*compose, *args], env=env, **kwargs)
+
+        # Resolve the proxy name on the host so the gateway never needs a direct DNS exception.
+        # Only stdout is captured (it holds the credentials); Compose's own errors reach the terminal.
+        config = run(['config', '--format', 'json'], stdout=subprocess.PIPE, check=True).stdout
+        resolved = subprocess.run([sys.executable, str(INFRA / 'proxy-resolve.py'), str(profile_file),
+                                   running_proxy_ip(compose, env)],
+                                  input=config, capture_output=True, env=env)
+        if resolved.returncode != 0:
+            sys.stderr.write(resolved.stderr.decode())
+            return 1
+        env['SOCKS5_RESOLVED_IP'] = resolved.stdout.decode().strip()
+        (bridge_dir / 'ports.json').write_text(json.dumps({'services': {'vpn-gateway': {'ports': [
+            {'target': int(p), 'published': p, 'host_ip': '127.0.0.1', 'protocol': 'tcp'} for p in ports]}}}))
+        compose += ['-f', str(bridge_dir / 'ports.json')]
+        run(['config', '--quiet'], check=True)
+        run(['build'], check=True)
+        run(['up', '-d', '--wait', 'vpn-gateway'], check=True)
+        old = signal.signal(signal.SIGINT, signal.SIG_IGN)  # the agent owns Ctrl+C
+        try:
+            return run(['run', '--rm', '--no-deps', *import_args, 'agent', AGENT_COMMAND[agent], *rest]).returncode
+        finally:
+            signal.signal(signal.SIGINT, old)
+    except subprocess.CalledProcessError as error:
+        return error.returncode or 1
+    finally:
+        cleanup()
+
+
+def main(argv):
+    # Closing the terminal or terminating us must still restore it and remove temporary files.
+    for signum in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(signum, lambda *_: sys.exit(143))
+    args = argv[1:]
+    if not args:
+        return choose()
+    if args[0] in ('-h', '--help'):
+        print(USAGE)
+        return 0
+    if args[0] == '--new':
+        if len(args) != 3:
+            die('usage: ai-box --new PROFILE AGENT')
+        return new_profile(args[1], args[2])
+    if args[0] == '--down':
+        if len(args) != 2:
+            die('usage: ai-box --down PROFILE')
+        return down(args[1])
+    if args[0].startswith('-'):
+        die(f'unknown option {args[0]}\n{USAGE}')
+    return launch(args[0], args[1:])
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main(sys.argv))
+    except KeyboardInterrupt:
+        sys.exit(130)

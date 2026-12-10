@@ -1,8 +1,8 @@
 *
-!Dockerfile.claude
+!Dockerfile.agent
 !Dockerfile.gateway
 !entrypoint.sh
-!claude-entrypoint.sh
+!agent-entrypoint.sh
 !gateway-config.py
 !unbound.conf
 !country-guard.py

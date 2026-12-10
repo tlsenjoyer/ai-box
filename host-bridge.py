@@ -114,7 +114,7 @@ def handle(conn):
             return
         binary = shutil.which(tool)
         if tool == 'orca':
-            binary = os.environ.get('CLAUDE_BOX_ORCA')
+            binary = os.environ.get('AI_BOX_ORCA')
             if not binary:
                 candidates = list(Path('/mnt/c/Users').glob('*/AppData/Local/Programs/orca/resources/bin/orca.exe'))
                 binary = str(candidates[0]) if len(candidates) == 1 else None
@@ -238,4 +238,4 @@ if __name__ == '__main__':
         serve(sys.argv[2])
     else:
         tool = 'connect' if Path(sys.argv[0]).name == 'host-connect' else Path(sys.argv[0]).name
-        raise SystemExit(client('/run/claude-box-host/control.sock', tool, sys.argv[1:]))
+        raise SystemExit(client('/run/ai-box-host/control.sock', tool, sys.argv[1:]))

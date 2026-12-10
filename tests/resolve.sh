@@ -29,7 +29,7 @@ grep -q '^0 packets dropped by kernel' /tmp/capture-stats
 if grep -q '[^[:space:]]' /tmp/capture; then
     echo 'FAIL: gateway emitted packets without a resolved address'; exit 1
 fi
-if nft list table inet claude_guard >/dev/null 2>&1; then
+if nft list table inet ai_guard >/dev/null 2>&1; then
     echo 'FAIL: firewall was installed for an unresolved proxy'; exit 1
 fi
 echo 'PASS: unresolved proxy name stops the gateway before the firewall; positive-control capture works; captured=0'

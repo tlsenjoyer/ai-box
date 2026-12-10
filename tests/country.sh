@@ -1,7 +1,7 @@
 #!/bin/bash
 # Offline state-machine test in a disposable gateway namespace, no real proxy.
 set -euo pipefail
-export SOCKS5_HOST=203.0.113.1 SOCKS5_PORT=1080 SOCKS5_USER=test SOCKS5_PASS=test
+export SOCKS5_HOST=203.0.113.1 SOCKS5_PORT=1080 SOCKS5_USER=test SOCKS5_PASS=test DEV_PORTS=3000,5173,8000
 sed '/# Keep the original route/,$d' /usr/local/bin/entrypoint.sh > /tmp/install-firewall
 bash /tmp/install-firewall
 mkdir -m 755 /tmp/mockbin
@@ -13,7 +13,7 @@ chmod 755 /tmp/mockbin/curl
 printf 'ip=203.0.113.9\nloc=NL\n' > /tmp/country-response
 chmod 644 /tmp/country-response
 assert_lease() {
-    nft -j list set inet claude_guard country_allowed | python3 -c '
+    nft -j list set inet ai_guard country_allowed | python3 -c '
 import json,sys
 sets=[entry["set"] for entry in json.load(sys.stdin)["nftables"] if "set" in entry]
 assert bool(sets[0].get("elem")) == bool(int(sys.argv[1])), "unexpected country lease"
@@ -39,8 +39,8 @@ assert_lease 0
 kill "$pid"
 wait "$pid" || true
 nft -f - <<'NFT'
-flush set inet claude_guard country_allowed
-add element inet claude_guard country_allowed { tcp timeout 1s }
+flush set inet ai_guard country_allowed
+add element inet ai_guard country_allowed { tcp timeout 1s }
 NFT
 sleep 2
 assert_lease 0

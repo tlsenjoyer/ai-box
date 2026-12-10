@@ -9,43 +9,43 @@ router=$(ip -4 route show default dev eth0 | awk 'NR==1 {print $3}')
 test -n "$router"
 docker_subnet=$(ip -o -4 addr show dev eth0 | awk 'NR==1 {print $4}' | python3 -c 'import ipaddress,sys; print(ipaddress.ip_interface(sys.stdin.read().strip()).network)')
 # A single nft transaction replaces rules without an unprotected interval.
-nft list table inet claude_guard >/dev/null 2>&1 || nft add table inet claude_guard
+nft list table inet ai_guard >/dev/null 2>&1 || nft add table inet ai_guard
 nft -f - <<RULES
-flush table inet claude_guard
-add set inet claude_guard country_allowed { type inet_proto; flags timeout; }
-flush set inet claude_guard country_allowed
-add chain inet claude_guard early_output { type filter hook output priority -310; policy accept; }
-add rule inet claude_guard early_output ip daddr 127.0.0.11 drop
-add chain inet claude_guard local_route { type route hook output priority -150; policy accept; }
-add rule inet claude_guard local_route ct mark 1 ct direction reply meta mark set 1
-add chain inet claude_guard output { type filter hook output priority -140; policy drop; }
-add chain inet claude_guard input { type filter hook input priority -140; policy drop; }
-add chain inet claude_guard forward { type filter hook forward priority -310; policy drop; }
-add rule inet claude_guard output meta nfproto ipv6 counter drop
-add rule inet claude_guard output ct mark 1 ct direction reply accept
-add rule inet claude_guard output ip daddr $router tcp dport { $dev_ports } accept
-add rule inet claude_guard output oifname "lo" ip daddr 127.0.0.1 tcp dport { $dev_ports } accept
-add rule inet claude_guard output oifname "lo" ip saddr 127.0.0.1 tcp sport { $dev_ports } accept
-add rule inet claude_guard output oifname "lo" ip daddr 127.0.0.1 udp dport 53 accept
-add rule inet claude_guard output oifname "lo" ip daddr 127.0.0.1 tcp dport 53 accept
-add rule inet claude_guard output oifname "lo" ip saddr 127.0.0.1 ip daddr 127.0.0.1 udp sport 53 accept
-add rule inet claude_guard output oifname "lo" ip saddr 127.0.0.1 ip daddr 127.0.0.1 tcp sport 53 accept
-add rule inet claude_guard output meta skuid 65532 oifname "eth0" ip daddr $proxy_ip tcp dport $proxy_port counter accept
-add rule inet claude_guard output ip daddr $proxy_ip counter drop
-add rule inet claude_guard output ip daddr $docker_subnet counter drop
-add rule inet claude_guard output ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.0.0.0/24, 192.168.0.0/16, 198.18.0.0/15, 224.0.0.0/4, 240.0.0.0/4 } counter drop
-add rule inet claude_guard output tcp dport 53 counter drop
-add rule inet claude_guard output oifname "tun0" meta l4proto @country_allowed counter accept
-add rule inet claude_guard output oifname "tun0" meta l4proto tcp reject with tcp reset
-add rule inet claude_guard output counter drop
-add rule inet claude_guard input meta nfproto ipv6 counter drop
-add rule inet claude_guard input iifname "eth0" tcp dport { $dev_ports } ct mark set 1 accept
-add rule inet claude_guard input iifname "eth0" ip saddr $router ct state established accept
-add rule inet claude_guard input iifname "lo" ip saddr 127.0.0.1 accept
-add rule inet claude_guard input iifname "eth0" ip saddr $proxy_ip tcp sport $proxy_port accept
-add rule inet claude_guard input iifname "tun0" meta l4proto @country_allowed accept
-add rule inet claude_guard input iifname "tun0" meta l4proto tcp reject with tcp reset
-add rule inet claude_guard input counter drop
+flush table inet ai_guard
+add set inet ai_guard country_allowed { type inet_proto; flags timeout; }
+flush set inet ai_guard country_allowed
+add chain inet ai_guard early_output { type filter hook output priority -310; policy accept; }
+add rule inet ai_guard early_output ip daddr 127.0.0.11 drop
+add chain inet ai_guard local_route { type route hook output priority -150; policy accept; }
+add rule inet ai_guard local_route ct mark 1 ct direction reply meta mark set 1
+add chain inet ai_guard output { type filter hook output priority -140; policy drop; }
+add chain inet ai_guard input { type filter hook input priority -140; policy drop; }
+add chain inet ai_guard forward { type filter hook forward priority -310; policy drop; }
+add rule inet ai_guard output meta nfproto ipv6 counter drop
+add rule inet ai_guard output ct mark 1 ct direction reply accept
+add rule inet ai_guard output ip daddr $router tcp dport { $dev_ports } accept
+add rule inet ai_guard output oifname "lo" ip daddr 127.0.0.1 tcp dport { $dev_ports } accept
+add rule inet ai_guard output oifname "lo" ip saddr 127.0.0.1 tcp sport { $dev_ports } accept
+add rule inet ai_guard output oifname "lo" ip daddr 127.0.0.1 udp dport 53 accept
+add rule inet ai_guard output oifname "lo" ip daddr 127.0.0.1 tcp dport 53 accept
+add rule inet ai_guard output oifname "lo" ip saddr 127.0.0.1 ip daddr 127.0.0.1 udp sport 53 accept
+add rule inet ai_guard output oifname "lo" ip saddr 127.0.0.1 ip daddr 127.0.0.1 tcp sport 53 accept
+add rule inet ai_guard output meta skuid 65532 oifname "eth0" ip daddr $proxy_ip tcp dport $proxy_port counter accept
+add rule inet ai_guard output ip daddr $proxy_ip counter drop
+add rule inet ai_guard output ip daddr $docker_subnet counter drop
+add rule inet ai_guard output ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.0.0.0/24, 192.168.0.0/16, 198.18.0.0/15, 224.0.0.0/4, 240.0.0.0/4 } counter drop
+add rule inet ai_guard output tcp dport 53 counter drop
+add rule inet ai_guard output oifname "tun0" meta l4proto @country_allowed counter accept
+add rule inet ai_guard output oifname "tun0" meta l4proto tcp reject with tcp reset
+add rule inet ai_guard output counter drop
+add rule inet ai_guard input meta nfproto ipv6 counter drop
+add rule inet ai_guard input iifname "eth0" tcp dport { $dev_ports } ct mark set 1 accept
+add rule inet ai_guard input iifname "eth0" ip saddr $router ct state established accept
+add rule inet ai_guard input iifname "lo" ip saddr 127.0.0.1 accept
+add rule inet ai_guard input iifname "eth0" ip saddr $proxy_ip tcp sport $proxy_port accept
+add rule inet ai_guard input iifname "tun0" meta l4proto @country_allowed accept
+add rule inet ai_guard input iifname "tun0" meta l4proto tcp reject with tcp reset
+add rule inet ai_guard input counter drop
 RULES
 # Keep the original route across process restarts; only the proxy uses eth0.
 ip route replace table 100 default via "$router" dev eth0
@@ -73,7 +73,7 @@ trap 'exit 143' TERM INT
 setpriv --reuid=65532 --regid=65532 --clear-groups --bounding-set=-all \
     tun2socks --config /run/tunnel.yaml >/dev/null 2>&1 &
 tunnel_pid=$!
-unbound -d -c /etc/unbound/claude.conf &
+unbound -d -c /etc/unbound/gateway.conf &
 dns_pid=$!
 printf '%s\n' "$tunnel_pid" > /run/tunnel.pid
 printf '%s\n' "$dns_pid" > /run/dns.pid
