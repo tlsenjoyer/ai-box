@@ -17,7 +17,7 @@ WATCH = ['WORKSPACE_DIR', 'PROJECTS_DIR', 'SOCKS5_RESOLVED_IP', 'BOX_HOSTNAME', 
          'GIT_AUTHOR_EMAIL', 'GIT_COMMITTER_NAME', 'GIT_COMMITTER_EMAIL', 'TZ', 'BOX_LOCALE',
          'BLOCKED_DOMAINS', 'HOST_PORTS', 'AGENT', 'EXPECTED_EXIT_COUNTRY', 'HOST_SSH_DIR']
 FAKE_DOCKER = '''#!/usr/bin/env python3
-import json, os, sys
+import json, os, sys, time
 argv = sys.argv[1:]
 record = {'argv': argv, 'env': {k: os.environ.get(k) for k in %r}}
 with open(os.environ['CALLS'], 'a') as f:
@@ -33,6 +33,7 @@ if 'config' in argv and '--format' in argv:
     print(json.dumps({'services': {'vpn-gateway': {'environment': env}}}))
 if 'ps' in argv: print('gateway-id')
 if 'inspect' in argv: print(os.environ.get('FAKE_INSPECT', ''))
+if 'run' in argv: time.sleep(float(os.environ.get('FAKE_RUN_DELAY', '0')))
 sys.exit(37 if 'run' in argv else 0)
 ''' % (WATCH,)
 
@@ -263,12 +264,78 @@ class Launcher(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('lowercase', result.stderr)
 
-    def test_invalid_dev_ports_are_reported_not_crashed(self):
-        self.profile('work', DEV_PORTS='3000,\u00b2')
-        result, _ = self.run_box('work')
+    def test_dev_ports_is_refused_with_a_pointer_to_the_replacement(self):
+        self.profile('work', DEV_PORTS='3000')
+        result, calls = self.run_box('work')
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('DEV_PORTS', result.stderr)
-        self.assertNotIn('Traceback', result.stderr)
+        self.assertIn('HOST_PORTS', result.stderr)
+        self.assertIsNone(self.final_run(calls))
+
+    def test_host_ports_are_validated_and_passed_to_the_gateway(self):
+        for bad in ('0', '70000', 'abc', '80,,81', '\u00b2'):
+            with self.subTest(bad=bad):
+                self.profile('work', HOST_PORTS=bad)
+                result, calls = self.run_box('work')
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('HOST_PORTS', result.stderr)
+                self.assertNotIn('Traceback', result.stderr)
+                self.assertIsNone(self.final_run(calls))
+        self.profile('work', HOST_PORTS="'5432, 8080'")
+        self.assertEqual(self.final_run(self.run_box('work')[1])['env']['HOST_PORTS'], '5432, 8080')
+        self.profile('work')
+        self.assertEqual(self.final_run(self.run_box('work')[1])['env']['HOST_PORTS'], '')
+
+    def test_compose_publishes_no_ports(self):
+        self.profile('work')
+        _, calls = self.run_box('work')
+        for call in calls:
+            self.assertFalse([a for a in call['argv'] if a.endswith('ports.json')], call['argv'])
+
+    def test_port_bridge_runs_for_the_session_against_the_gateway(self):
+        self.profile('work')
+        _, calls = self.run_box('work', FAKE_RUN_DELAY='3', FAKE_INSPECT='172.18.0.2')
+        bridge_calls = [c['argv'] for c in calls if c['argv'][:1] in (['exec'], ['inspect'])]
+        self.assertTrue(bridge_calls, 'the port bridge never queried the gateway')
+        self.assertTrue(all('gateway-id' in argv for argv in bridge_calls), bridge_calls)
+        # Nothing survives the session: the per-profile state file is gone.
+        self.assertFalse(list(self.state.rglob('ports.json')))
+
+    # --- ai-box --ports ---------------------------------------------------------
+    def write_ports_state(self, name, pid, forwarded=(), waiting=(), error=None):
+        directory = self.state / 'ai-box' / 'profiles' / name
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / 'ports.json').write_text(json.dumps(
+            {'pid': pid, 'container': 'c', 'forwarded': list(forwarded), 'waiting': list(waiting), 'error': error}))
+
+    def dead_pid(self):
+        process = subprocess.Popen(['true'])
+        process.wait()
+        return process.pid
+
+    def test_ports_lists_active_and_waiting_forwards_of_all_profiles(self):
+        self.write_ports_state('work', os.getpid(), forwarded=[3000, 5173], waiting=[8000])
+        self.write_ports_state('other', os.getpid(), forwarded=[9000])
+        result, calls = self.run_box('--ports')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        rows = [line.split() for line in result.stdout.splitlines()]
+        self.assertIn(['work', '3000', 'forwarded'], rows)
+        self.assertIn(['work', '5173', 'forwarded'], rows)
+        self.assertIn(['work', '8000', 'waiting'], rows)
+        self.assertIn(['other', '9000', 'forwarded'], rows)
+        self.assertEqual(calls, [])
+
+    def test_ports_ignores_stale_state_and_says_when_empty(self):
+        self.write_ports_state('gone', self.dead_pid(), forwarded=[3000])
+        result, _ = self.run_box('--ports')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn('3000', result.stdout)
+        self.assertIn('no active', result.stdout)
+
+    def test_ports_reports_a_bridge_error(self):
+        self.write_ports_state('work', os.getpid(), error='gateway has no address yet')
+        result, _ = self.run_box('--ports')
+        self.assertIn('gateway has no address yet', result.stdout)
 
     def test_hostname_is_persistent_distinct_and_overridable(self):
         self.profile('one')

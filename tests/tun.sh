@@ -1,7 +1,7 @@
 #!/bin/bash
 # Explicit gateway startup check with a deliberately unavailable proxy.
 set -euo pipefail
-export SOCKS5_PROXY='socks5://test:test@203.0.113.1:1080' EXPECTED_EXIT_COUNTRY='' DEV_PORTS=3000,5173,8000
+export SOCKS5_PROXY='socks5://test:test@203.0.113.1:1080' EXPECTED_EXIT_COUNTRY=''
 bash /usr/local/bin/entrypoint.sh &
 gateway_pid=$!
 cleanup() {

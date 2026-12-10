@@ -6,5 +6,6 @@
 !gateway-config.py
 !unbound.conf
 !country-guard.py
+!portfwd.py
 !host-bridge.py
 !session-import.py

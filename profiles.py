@@ -42,8 +42,8 @@ def settings(name='NAME'):
         Setting('HOST_SSH_DIR', 'Host SSH directory mounted for the agent.', default='~/.ssh'),
         Setting('COMPOSE_PROJECT', 'Compose project name; set an old name to reuse its volumes.',
                 default=f'ai-box-{name}'),
-        Setting('DEV_PORTS', 'Development TCP ports published on host loopback (replaced by automatic forwarding).',
-                default='3000,5173,8000'),
+        Setting('HOST_PORTS', 'Comma-separated TCP ports of the host (docker-bridge address) the agent may reach.',
+                default=''),
     ]
 
 
@@ -110,11 +110,11 @@ def load_all(environ=os.environ):
             for path in sorted(directory.glob('*.env')) if NAME_RE.match(path.stem)}
 
 
-def _gateway_parser():
+def _gateway_config():
     spec = importlib.util.spec_from_file_location('gateway_config', Path(__file__).with_name('gateway-config.py'))
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    return module._parse
+    return module
 
 
 def proxy_key(values):
@@ -124,12 +124,17 @@ def proxy_key(values):
     raw = values.get('SOCKS5_PROXY')
     if raw:
         try:
-            host, port, user, password = _gateway_parser()(raw)
+            host, port, user, password = _gateway_config()._parse(raw)
         except ValueError:
             return (raw,)  # invalid: only an identical string counts as the same
         return (str(host).lower(), str(port), user, password)
     parts = tuple(values.get(k, '') for k in ('SOCKS5_HOST', 'SOCKS5_PORT', 'SOCKS5_USER', 'SOCKS5_PASS'))
     return (parts[0].lower(), *parts[1:]) if any(parts) else ()
+
+
+def check_host_ports(raw):
+    """Raise ValueError unless `raw` is a valid HOST_PORTS list (same rules as the gateway)."""
+    _gateway_config().host_ports({'HOST_PORTS': raw})
 
 
 def shared_proxy_peer(name, profile, everyone):

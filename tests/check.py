@@ -51,10 +51,17 @@ class Checks(unittest.TestCase):
             with self.subTest(uri=uri), self.assertRaises(ValueError):
                 module.config({'SOCKS5_PROXY': uri})
 
+    def test_host_ports_setting(self):
+        self.assertEqual(module.host_ports({}), [])
+        self.assertEqual(module.host_ports({'HOST_PORTS': ''}), [])
+        self.assertEqual(module.host_ports({'HOST_PORTS': '5432, 8080,5432'}), [5432, 8080])
+        for bad in ('0', '65536', 'abc', '80,,81', '\u00b2', '-1', '80;81'):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                module.host_ports({'HOST_PORTS': bad})
+
     def test_gateway_requires_resolved_address(self):
         result = subprocess.run(['python3', str(ROOT / 'gateway-config.py')], capture_output=True, text=True,
-                                env={'PATH': os.environ['PATH'], 'DEV_PORTS': '3000',
-                                     'SOCKS5_PROXY': 'socks5://user:secret@proxy.example:1080'})
+                                env={'PATH': os.environ['PATH'], 'SOCKS5_PROXY': 'socks5://user:secret@proxy.example:1080'})
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('launcher', result.stderr)
         self.assertNotIn('secret', result.stderr)
@@ -70,7 +77,7 @@ class Checks(unittest.TestCase):
     def test_profiles_share_images(self):
         env = {**os.environ, 'BOX_HOSTNAME': 'desktop-test', 'TZ': 'UTC', 'BOX_LOCALE': 'en_US.UTF-8',
                'WORKSPACE_DIR': '/tmp', 'PROJECTS_DIR': '/tmp', 'HOST_SSH_DIR': '/tmp', 'HOST_BRIDGE_DIR': '/tmp',
-               'DEV_PORTS': '3000'}
+               'HOST_PORTS': ''}
         images = set()
         for project in ('ai-box-one', 'ai-box-two'):
             out = subprocess.run(['docker', 'compose', '-f', str(ROOT / 'docker-compose.yml'), '-p', project,

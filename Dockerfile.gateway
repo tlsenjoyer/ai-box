@@ -6,7 +6,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     nftables iproute2 unbound dnsutils curl ca-certificates locales locales-all tzdata python3 util-linux tcpdump procps \
     && rm -rf /var/lib/apt/lists/* && localedef -i en_US -f UTF-8 en_US.UTF-8
 COPY --from=build /out/tun2socks /usr/local/bin/tun2socks
-COPY entrypoint.sh gateway-config.py country-guard.py /usr/local/bin/
+COPY entrypoint.sh gateway-config.py country-guard.py portfwd.py /usr/local/bin/
 COPY unbound.conf /etc/unbound/gateway.conf
 ENV LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8
 ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]

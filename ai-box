@@ -25,7 +25,8 @@ USAGE = '''usage:
   ai-box PROFILE [ARGS...]     start the profile; ARGS go to its agent
   ai-box PROFILE --import-sessions [ARGS...]   (Claude Code profiles only)
   ai-box --new PROFILE AGENT   create a profile from the template (AGENT: claude or agy)
-  ai-box --down PROFILE        stop the profile's gateway and network; volumes are kept'''
+  ai-box --down PROFILE        stop the profile's gateway and network; volumes are kept
+  ai-box --ports               show active and waiting port forwards of all running profiles'''
 
 
 def die(message):
@@ -206,6 +207,38 @@ def start_host_bridge(bridge_dir):
     die('host bridge did not start')
 
 
+def ports_state_file(name):
+    return profiles.state_dir() / 'profiles' / name / 'ports.json'
+
+
+def start_port_forwarder(name, gateway_id):
+    """Forward ports the profile starts listening on to the host loopback for the length of the session."""
+    return subprocess.Popen([sys.executable, str(INFRA / 'portfwd.py'), 'bridge', '--container', gateway_id,
+                             '--state', str(ports_state_file(name))])
+
+
+def print_ports():
+    rows = []
+    for state in sorted((profiles.state_dir() / 'profiles').glob('*/ports.json')):
+        try:
+            data = json.loads(state.read_text())
+            os.kill(data['pid'], 0)
+        except (OSError, ValueError, KeyError):
+            continue  # the session is over: a stale file means no forwards
+        name = state.parent.name
+        rows += [(name, str(port), 'forwarded') for port in data['forwarded']]
+        rows += [(name, str(port), 'waiting') for port in data['waiting']]
+        if data.get('error'):
+            rows.append((name, '-', f'error: {data["error"]}'))
+    if not rows:
+        print('no active port forwards')
+    for row in rows:
+        print('  '.join(row))
+    if any(row[2] == 'waiting' for row in rows):
+        print('waiting: the host port is in use; it is forwarded as soon as it is free')
+    return 0
+
+
 def running_proxy_ip(compose, env):
     """Address the already-running gateway is pinned to, if any (never printed)."""
     ids = subprocess.run([*compose, 'ps', '-q', 'vpn-gateway'], capture_output=True, text=True, env=env).stdout.split()
@@ -240,6 +273,9 @@ def launch(name, rest):
             die(f'{profile_file} is ignored: profile names are lowercase latin letters, digits and "-"; rename the file')
         die(f'profile {name} not found; create it with: ai-box --new {name} claude  (or agy)')
     values = everyone[name]
+    if 'DEV_PORTS' in values:
+        die(f'DEV_PORTS in {profile_file} was removed: ports opened by the agent are forwarded automatically; '
+            'HOST_PORTS lists the host ports the agent may reach')
     dollars = profiles.unquoted_dollar_keys(profile_file.read_text())
     if dollars:
         die(f'{", ".join(dollars)} in {profile_file} contains $ outside single quotes; '
@@ -288,19 +324,21 @@ def launch(name, rest):
     env['BOX_HOSTNAME'] = values.get('BOX_HOSTNAME') or persistent_hostname(name)
     if not HOSTNAME_RE.fullmatch(env['BOX_HOSTNAME']):
         die('BOX_HOSTNAME must be a valid hostname')
-    ports = [p for p in env['DEV_PORTS'].split(',') if p]
-    if not ports or not all(p.isascii() and p.isdigit() and 1024 <= int(p) <= 65535 for p in ports):
-        die('DEV_PORTS must contain unprivileged TCP ports')
+    try:
+        profiles.check_host_ports(env['HOST_PORTS'])
+    except ValueError as error:
+        die(f'{error} (in {profile_file})')
 
     bridge_dir = Path(tempfile.mkdtemp(prefix='ai-box-host.'))
     env['HOST_BRIDGE_DIR'] = str(bridge_dir)
     env.setdefault('AI_BOX_ORCA', '')
-    bridge = None
+    bridge = forwarder = None
 
     def cleanup():
-        if bridge:
-            bridge.terminate()
-            bridge.wait()
+        for process in (forwarder, bridge):
+            if process:
+                process.terminate()
+                process.wait()
         subprocess.run(['rm', '-rf', '--', str(bridge_dir)])
     try:
         bridge = start_host_bridge(bridge_dir)
@@ -327,12 +365,11 @@ def launch(name, rest):
             sys.stderr.write(resolved.stderr.decode())
             return 1
         env['SOCKS5_RESOLVED_IP'] = resolved.stdout.decode().strip()
-        (bridge_dir / 'ports.json').write_text(json.dumps({'services': {'vpn-gateway': {'ports': [
-            {'target': int(p), 'published': p, 'host_ip': '127.0.0.1', 'protocol': 'tcp'} for p in ports]}}}))
-        compose += ['-f', str(bridge_dir / 'ports.json')]
         run(['config', '--quiet'], check=True)
         run(['build'], check=True)
         run(['up', '-d', '--wait', 'vpn-gateway'], check=True)
+        gateway_id = run(['ps', '-q', 'vpn-gateway'], stdout=subprocess.PIPE, text=True, check=True).stdout.split()[0]
+        forwarder = start_port_forwarder(name, gateway_id)
         old = signal.signal(signal.SIGINT, signal.SIG_IGN)  # the agent owns Ctrl+C
         try:
             return run(['run', '--rm', '--no-deps', *import_args, 'agent', AGENT_COMMAND[agent], *rest]).returncode
@@ -358,6 +395,10 @@ def main(argv):
         if len(args) != 3:
             die('usage: ai-box --new PROFILE AGENT')
         return new_profile(args[1], args[2])
+    if args[0] == '--ports':
+        if len(args) != 1:
+            die('usage: ai-box --ports')
+        return print_ports()
     if args[0] == '--down':
         if len(args) != 2:
             die('usage: ai-box --down PROFILE')

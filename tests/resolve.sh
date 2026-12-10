@@ -18,7 +18,7 @@ timeout 8 tcpdump -Z root -p -n -l -i eth0 -Q out 'ip' > /tmp/capture 2>/tmp/cap
 capture_pid=$!
 sleep 1
 status=0
-SOCKS5_PROXY='socks5://test:test@proxy.example:1080' DEV_PORTS=3000 EXPECTED_EXIT_COUNTRY= \
+SOCKS5_PROXY='socks5://test:test@proxy.example:1080' EXPECTED_EXIT_COUNTRY= \
     bash /usr/local/bin/entrypoint.sh 2>/tmp/stderr || status=$?
 test "$status" -ne 0
 grep -q 'launcher' /tmp/stderr

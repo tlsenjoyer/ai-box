@@ -69,6 +69,18 @@ def config(env):
     return host, port, 'socks5://' + quote(user, safe='') + ':' + quote(password, safe='') + f'@{host}:{port}'
 
 
+def host_ports(env):
+    """TCP ports of the docker-bridge host address that the profile may reach (default: none)."""
+    raw = (env.get('HOST_PORTS') or '').replace(' ', '')
+    ports = []
+    for item in raw.split(',') if raw else []:
+        if not (item.isascii() and item.isdigit() and 1 <= int(item) <= 65535):
+            raise ValueError('HOST_PORTS must list TCP ports 1..65535')
+        if int(item) not in ports:
+            ports.append(int(item))
+    return ports
+
+
 def main():
     try:
         host, port, proxy = config(os.environ)
@@ -76,10 +88,11 @@ def main():
         raise SystemExit(str(error)) from None
     except (KeyError, ValueError, TypeError):
         raise SystemExit('Invalid SOCKS5 configuration (IPv4, port, nonempty credentials required)') from None
-    ports = [int(p) for p in os.environ['DEV_PORTS'].split(',') if p]
-    if not ports or any(not 1024 <= p <= 65535 for p in ports):
-        raise SystemExit('DEV_PORTS must contain unprivileged TCP ports')
-    Path('/run/dev-ports').write_text(', '.join(map(str, ports)))
+    try:
+        ports = host_ports(os.environ)
+    except ValueError as error:
+        raise SystemExit(str(error)) from None
+    Path('/run/host-ports').write_text(', '.join(map(str, ports)))
     Path('/run/proxy-address').write_text(f'{host} {port}\n')
     path = Path('/run/tunnel.yaml')
     path.unlink(missing_ok=True)

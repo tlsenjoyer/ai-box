@@ -1,7 +1,7 @@
 #!/bin/bash
 # Runs inside the gateway image with NET_ADMIN/CHOWN/NET_RAW; no TUN or real secrets.
 set -euo pipefail
-export SOCKS5_HOST=203.0.113.1 SOCKS5_PORT=1080 SOCKS5_USER=test SOCKS5_PASS=test DEV_PORTS=3000,5173,8000 EXPECTED_EXIT_COUNTRY=
+export SOCKS5_HOST=203.0.113.1 SOCKS5_PORT=1080 SOCKS5_USER=test SOCKS5_PASS=test EXPECTED_EXIT_COUNTRY=
 sed '/# Keep the original route/,$d' /usr/local/bin/entrypoint.sh > /tmp/install-firewall
 bash /tmp/install-firewall
 # Prove the capture sees a permitted SYN before testing absence of traffic.

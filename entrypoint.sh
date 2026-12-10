@@ -4,9 +4,13 @@ umask 077
 python3 /usr/local/bin/country-guard.py --validate
 python3 /usr/local/bin/gateway-config.py
 read -r proxy_ip proxy_port < /run/proxy-address
-dev_ports=$(cat /run/dev-ports)
+host_ports=$(cat /run/host-ports)
+relay_port=$(python3 -c 'import sys; sys.path.insert(0, "/usr/local/bin"); import portfwd; print(portfwd.RELAY_PORT)')
 router=$(ip -4 route show default dev eth0 | awk 'NR==1 {print $3}')
 test -n "$router"
+# Outbound access to the docker-bridge host address: only ports the profile lists (default: none).
+host_rule=''
+[[ -z "$host_ports" ]] || host_rule="add rule inet ai_guard output ip daddr $router tcp dport { $host_ports } accept"
 docker_subnet=$(ip -o -4 addr show dev eth0 | awk 'NR==1 {print $4}' | python3 -c 'import ipaddress,sys; print(ipaddress.ip_interface(sys.stdin.read().strip()).network)')
 # A single nft transaction replaces rules without an unprotected interval.
 nft list table inet ai_guard >/dev/null 2>&1 || nft add table inet ai_guard
@@ -23,13 +27,9 @@ add chain inet ai_guard input { type filter hook input priority -140; policy dro
 add chain inet ai_guard forward { type filter hook forward priority -310; policy drop; }
 add rule inet ai_guard output meta nfproto ipv6 counter drop
 add rule inet ai_guard output ct mark 1 ct direction reply accept
-add rule inet ai_guard output ip daddr $router tcp dport { $dev_ports } accept
-add rule inet ai_guard output oifname "lo" ip daddr 127.0.0.1 tcp dport { $dev_ports } accept
-add rule inet ai_guard output oifname "lo" ip saddr 127.0.0.1 tcp sport { $dev_ports } accept
-add rule inet ai_guard output oifname "lo" ip daddr 127.0.0.1 udp dport 53 accept
-add rule inet ai_guard output oifname "lo" ip daddr 127.0.0.1 tcp dport 53 accept
-add rule inet ai_guard output oifname "lo" ip saddr 127.0.0.1 ip daddr 127.0.0.1 udp sport 53 accept
-add rule inet ai_guard output oifname "lo" ip saddr 127.0.0.1 ip daddr 127.0.0.1 tcp sport 53 accept
+$host_rule
+# Loopback of the namespace is not an exit: servers, the resolver and the port relay talk over it.
+add rule inet ai_guard output oifname "lo" ip saddr 127.0.0.1 ip daddr 127.0.0.1 accept
 add rule inet ai_guard output meta skuid 65532 oifname "eth0" ip daddr $proxy_ip tcp dport $proxy_port counter accept
 add rule inet ai_guard output ip daddr $proxy_ip counter drop
 add rule inet ai_guard output ip daddr $docker_subnet counter drop
@@ -39,7 +39,8 @@ add rule inet ai_guard output oifname "tun0" meta l4proto @country_allowed count
 add rule inet ai_guard output oifname "tun0" meta l4proto tcp reject with tcp reset
 add rule inet ai_guard output counter drop
 add rule inet ai_guard input meta nfproto ipv6 counter drop
-add rule inet ai_guard input iifname "eth0" tcp dport { $dev_ports } ct mark set 1 accept
+# The port relay answers only the docker-bridge host address; replies are marked so they skip the TUN.
+add rule inet ai_guard input iifname "eth0" ip saddr $router tcp dport $relay_port ct mark set 1 accept
 add rule inet ai_guard input iifname "eth0" ip saddr $router ct state established accept
 add rule inet ai_guard input iifname "lo" ip saddr 127.0.0.1 accept
 add rule inet ai_guard input iifname "eth0" ip saddr $proxy_ip tcp sport $proxy_port accept
@@ -64,7 +65,7 @@ ip route del default via "$router" dev eth0 2>/dev/null || true
 ip route replace default via "$router" dev eth0 metric 100
 cleanup() {
     trap - EXIT TERM INT
-    kill "${tunnel_pid:-}" "${dns_pid:-}" "${country_pid:-}" 2>/dev/null || true
+    kill "${tunnel_pid:-}" "${dns_pid:-}" "${country_pid:-}" "${relay_pid:-}" 2>/dev/null || true
     wait 2>/dev/null || true
     # Never remove the firewall or routes on exit.
 }
@@ -79,5 +80,9 @@ printf '%s\n' "$tunnel_pid" > /run/tunnel.pid
 printf '%s\n' "$dns_pid" > /run/dns.pid
 python3 /usr/local/bin/country-guard.py &
 country_pid=$!
-wait -n "$tunnel_pid" "$dns_pid" "$country_pid" || true
+setpriv --reuid=65534 --regid=65534 --clear-groups --bounding-set=-all \
+    python3 /usr/local/bin/portfwd.py relay &
+relay_pid=$!
+printf '%s\n' "$relay_pid" > /run/relay.pid
+wait -n "$tunnel_pid" "$dns_pid" "$country_pid" "$relay_pid" || true
 exit 1
