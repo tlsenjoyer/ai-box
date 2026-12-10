@@ -7,29 +7,56 @@ from pathlib import Path
 from urllib.parse import quote, unquote, urlsplit
 
 
+class ProxyNotResolved(ValueError):
+    pass
+
+
+def proxy_hostname(env):
+    """The proxy host name of a SOCKS5_PROXY URI, or None for an IPv4 literal / split config."""
+    if not env.get('SOCKS5_PROXY'):
+        return None
+    hostname = _parse(env['SOCKS5_PROXY'])[0]
+    try:
+        ipaddress.IPv4Address(hostname)
+        return None
+    except ipaddress.AddressValueError:
+        return _checked_hostname(hostname)
+
+
+def _checked_hostname(hostname):
+    if not hostname or any(c not in 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-' for c in hostname):
+        raise ValueError('invalid proxy hostname')
+    return hostname
+
+
+def _parse(raw):
+    if not raw.startswith('socks5://'):
+        raise ValueError('SOCKS5 scheme required')
+    if '@' not in raw:
+        fields = raw[len('socks5://'):].split(':', 3)
+        if len(fields) != 4:
+            raise ValueError('invalid SOCKS5 URI')
+        hostname, port, user, password = map(unquote, fields)
+    else:
+        parsed = urlsplit(raw)
+        if parsed.path or parsed.query or parsed.fragment:
+            raise ValueError('unexpected SOCKS5 URI components')
+        hostname, port = parsed.hostname, parsed.port
+        user, password = unquote(parsed.username or ''), unquote(parsed.password or '')
+    return hostname, port, user, password
+
+
 def config(env):
     if env.get('SOCKS5_PROXY'):
-        raw = env['SOCKS5_PROXY']
-        if not raw.startswith('socks5://'):
-            raise ValueError('SOCKS5 scheme required')
-        if '@' not in raw:
-            fields = raw[len('socks5://'):].split(':', 3)
-            if len(fields) != 4:
-                raise ValueError('invalid SOCKS5 URI')
-            hostname, port, user, password = map(unquote, fields)
-        else:
-            parsed = urlsplit(raw)
-            if parsed.path or parsed.query or parsed.fragment:
-                raise ValueError('unexpected SOCKS5 URI components')
-            hostname, port = parsed.hostname, parsed.port
-            user, password = unquote(parsed.username or ''), unquote(parsed.password or '')
-        # Bootstrap must not resolve the proxy through Docker/host DNS.
+        hostname, port, user, password = _parse(env['SOCKS5_PROXY'])
         try:
             host = str(ipaddress.IPv4Address(hostname))
         except ipaddress.AddressValueError:
-            if not hostname or any(c not in 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-' for c in hostname):
-                raise ValueError('invalid proxy hostname')
-            host = str(ipaddress.IPv4Address(env.get('SOCKS5_BOOTSTRAP_IP', '')))
+            _checked_hostname(hostname)
+            # The gateway never resolves names: the launcher pins the address.
+            if not env.get('SOCKS5_RESOLVED_IP'):
+                raise ProxyNotResolved('proxy host name needs a launcher-resolved address; start the gateway through the launcher')
+            host = str(ipaddress.IPv4Address(env['SOCKS5_RESOLVED_IP']))
     else:
         host, port = env['SOCKS5_HOST'], env['SOCKS5_PORT']
         user, password = env['SOCKS5_USER'], env['SOCKS5_PASS']
@@ -45,6 +72,8 @@ def config(env):
 def main():
     try:
         host, port, proxy = config(os.environ)
+    except ProxyNotResolved as error:
+        raise SystemExit(str(error)) from None
     except (KeyError, ValueError, TypeError):
         raise SystemExit('Invalid SOCKS5 configuration (IPv4, port, nonempty credentials required)') from None
     ports = [int(p) for p in os.environ['DEV_PORTS'].split(',') if p]

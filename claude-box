@@ -54,6 +54,17 @@ if [[ "${1:-}" == --import-sessions ]]; then
     import_args=(-v "$HOST_BRIDGE_DIR/sessions:/run/session-import:ro")
 fi
 compose=(docker compose --project-directory "$infra" --env-file "$env_file" -f "$infra/docker-compose.yml" -p "${CLAUDE_BOX_NAME:-claude-box}")
+# Resolve on the host so the gateway never needs a direct DNS exception. Any
+# address from the environment is discarded; only the fresh resolution counts.
+unset SOCKS5_RESOLVED_IP SOCKS5_BOOTSTRAP_IP
+gateway_id=$("${compose[@]}" ps -q vpn-gateway 2>/dev/null | head -n 1 || true)
+current_ip=
+if [[ -n "$gateway_id" ]]; then
+    current_ip=$(docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$gateway_id" 2>/dev/null \
+        | sed -n 's/^SOCKS5_RESOLVED_IP=//p' | head -n 1 || true)
+fi
+SOCKS5_RESOLVED_IP=$("${compose[@]}" config --format json | python3 "$infra/proxy-resolve.py" "$env_file" "$current_ip")
+export SOCKS5_RESOLVED_IP
 "${compose[@]}" config --format json | python3 -c '
 import json,sys
 from pathlib import Path

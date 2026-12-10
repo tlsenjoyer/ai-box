@@ -5,7 +5,7 @@
 | Сценарий | Результат | Доказательство / ограничение |
 |---|---|---|
 | Python и shell syntax | PASS | `py_compile`, `bash -n`, ShellCheck `-S warning` по launcher, entrypoints и shell tests |
-| Контракты конфигурации/launcher/environment | PASS | 5 тестов `tests/check.py`: URI, pin имени без host DNS, country validation, argv/exit, очистка environment |
+| Контракты конфигурации/launcher/environment | PASS | `tests/check.py`: URI, шлюз не разрешает имя, country validation, argv/exit, очистка environment |
 | Локальный транспорт хостовых команд | PASS | Фикстура Unix-сокета: stdin/stdout/stderr, exit 37; это не сетевая приёмка SSH |
 | Импорт сессий | PASS | Фикстуры prepare/install, subagents, повторный запуск сохраняет продолжение и оригинал, оборванный JSONL отклоняется |
 | Закрытая политика firewall | PASS | В отдельном gateway namespace без TUN: прямые TCP/UDP/Docker DNS заблокированы; вырос drop counter, capture на eth0 = 0, drops = 0; повторная установка правил проходит |
@@ -18,7 +18,9 @@
 | Изоляция Orca от постороннего контейнера | NOT RUN | Отказ отдельного контейнера без mount ещё не подтверждён |
 | Реальные SSH 22/40000/50000/произвольный, scp/sftp/Ansible/sshnode/Git SSH | NOT RUN | Нужен контролируемый SSH-получатель; работающий SOCKS5 для одновременного сравнения маршрутов |
 | ICMPv4 Echo на получателе и при отказе SOCKS5 | NOT RUN | Нужны контролируемый получатель и работающий сетевой запуск; синтетический ответ не используется |
-| Выходной IP/страна, DoT/DNS и kill/restart/recreate | NOT RUN | Настоящий SOCKS5 недоступен; офлайн firewall/state-machine и TUN startup tests не заменяют эти сценарии |
+| Разрешение имени SOCKS5 на хосте (детерминированный выбор, игнор внешнего адреса, ошибка при устаревшей настройке) | PASS | `tests/check.py` через публичный запуск launcher с поддельными `docker`/`curl`: наименьший адрес, текущий адрес сохраняется, внешний `SOCKS5_RESOLVED_IP` игнорируется, `SOCKS5_BOOTSTRAP_IP`/`SOCKS5_RESOLVED_IP` в env-файле дают ошибку с подсказкой, неразрешённое имя останавливает запуск до `up`/`run`. В этих тестах Cloudflare подменён поддельным `curl`; реальное разрешение — в строке с FAIL ниже |
+| Шлюз без готового адреса прокси | PASS | `tests/resolve.sh` в образе шлюза: завершение с ошибкой до установки firewall, capture eth0 = 0 пакетов, drops = 0, положительный контроль захвата (UDP на `192.0.2.1`) виден |
+| Выходной IP/страна, DoT/DNS и kill/restart/recreate | FAIL | `proxy.example:1080` разрешился в `203.0.113.10` (документационные значения), но endpoint вернул HTTP 400 на SOCKS5 greeting; TUN-запрос сбросился, DoT получил SERVFAIL. Нужен настоящий SOCKS5 endpoint/порт |
 | Активные соединения при смене страны/истечении результата | NOT RUN | Нужны реальный SOCKS5, контролируемый получатель и metadata capture |
 | UDP | SKIP | Провайдер не проверен, внешний UDP намеренно блокируется; факт доставки не заявляется |
 | IPv6 в полной цепочке | NOT RUN | sysctl/nft заданы, полный рабочий запуск не выполнен |
@@ -35,6 +37,9 @@ docker build -f Dockerfile.gateway -t claude-box-vpn-gateway .
 docker run --rm --cap-drop ALL --cap-add NET_ADMIN --cap-add CHOWN \
   --cap-add NET_RAW --cap-add SETUID --cap-add SETGID --entrypoint bash \
   -v "$PWD/tests/firewall.sh:/test:ro" claude-box-vpn-gateway /test
+docker run --rm --cap-drop ALL --cap-add NET_ADMIN --cap-add CHOWN \
+  --cap-add NET_RAW --cap-add SETUID --cap-add SETGID --entrypoint bash \
+  -v "$PWD/tests/resolve.sh:/test:ro" claude-box-vpn-gateway /test
 docker run --rm --cap-drop ALL --cap-add NET_ADMIN --cap-add CHOWN \
   --cap-add SETUID --cap-add SETGID --cap-add SETPCAP --entrypoint bash \
   -v "$PWD/tests/country.sh:/test:ro" claude-box-vpn-gateway /test
