@@ -10,6 +10,10 @@ from pathlib import Path
 
 # Clearcut logging endpoint (play.googleapis.com/log) and the Sentry zone linked into the binary.
 AGY_BLOCKED_DOMAINS = 'play.googleapis.com,sentry.io'
+# Hosts the Claude Code network docs list as optional telemetry and error reporting (Datadog), plus the
+# Statsig proxy and Sentry that older versions used. api.anthropic.com also carries telemetry but cannot
+# be blocked; DISABLE_TELEMETRY and friends in docker-compose.yml cover it.
+CLAUDE_BLOCKED_DOMAINS = 'datadoghq.com,browser-intake-us5-datadoghq.com,sentry.io,statsig.anthropic.com'
 AGENTS = {'claude': 'Claude Code', 'agy': 'Antigravity CLI'}
 # Lowercase only: the name becomes part of a Compose project name, which must be lowercase.
 NAME_RE = re.compile(r'^[a-z0-9][a-z0-9-]*$')
@@ -48,7 +52,7 @@ def settings(name='NAME'):
                 default=f'ai-box-{name}'),
         Setting('BLOCKED_DOMAINS', 'Comma-separated domains (with subdomains) the gateway resolver refuses, e.g. analytics. '
                 'An empty value switches the list off.', default='', empty_is_value=True,
-                agent_defaults={'agy': AGY_BLOCKED_DOMAINS}),
+                agent_defaults={'agy': AGY_BLOCKED_DOMAINS, 'claude': CLAUDE_BLOCKED_DOMAINS}),
         Setting('HOST_PORTS', 'Comma-separated TCP ports of the host (docker-bridge address) the agent may reach.',
                 default=''),
     ]

@@ -288,21 +288,25 @@ class Launcher(unittest.TestCase):
 
     def test_blocked_domains_default_per_agent_and_override(self):
         agy_default = 'play.googleapis.com,sentry.io'
+        claude_default = 'datadoghq.com,browser-intake-us5-datadoghq.com,sentry.io,statsig.anthropic.com'
         self.profile('gem', agent='agy')
         self.profile('cl', proxy='socks5://u:p@203.0.113.2:1080')
         self.assertEqual(self.final_run(self.run_box('gem')[1])['env']['BLOCKED_DOMAINS'], agy_default)
-        self.assertEqual(self.final_run(self.run_box('cl')[1])['env']['BLOCKED_DOMAINS'], '')
+        self.assertEqual(self.final_run(self.run_box('cl')[1])['env']['BLOCKED_DOMAINS'], claude_default)
         self.profile('gem', agent='agy', BLOCKED_DOMAINS='example.org')
         self.assertEqual(self.final_run(self.run_box('gem')[1])['env']['BLOCKED_DOMAINS'], 'example.org')
         # An explicit empty value switches the list off; it does not fall back to the default.
         self.profile('gem', agent='agy', BLOCKED_DOMAINS='')
         self.assertEqual(self.final_run(self.run_box('gem')[1])['env']['BLOCKED_DOMAINS'], '')
+        self.profile('cl', proxy='socks5://u:p@203.0.113.2:1080', BLOCKED_DOMAINS='')
+        self.assertEqual(self.final_run(self.run_box('cl')[1])['env']['BLOCKED_DOMAINS'], '')
 
     def test_template_shows_the_blocked_domains_default(self):
         self.run_box('--new', 'gem', 'agy')
         self.run_box('--new', 'cl', 'claude')
         self.assertIn('\n#BLOCKED_DOMAINS=play.googleapis.com,sentry.io\n', (self.profiles / 'gem.env').read_text())
-        self.assertIn('\n#BLOCKED_DOMAINS=\n', (self.profiles / 'cl.env').read_text())
+        self.assertIn('\n#BLOCKED_DOMAINS=datadoghq.com,browser-intake-us5-datadoghq.com,sentry.io,statsig.anthropic.com\n',
+                      (self.profiles / 'cl.env').read_text())
 
     def test_invalid_blocked_domains_are_refused(self):
         for bad in ('a b.com', 'x"y.com', 'bad..com', '-x.com'):
