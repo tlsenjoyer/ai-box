@@ -43,7 +43,6 @@ ai-box --down ИМЯ              # остановить шлюз и сеть п
 | `SOCKS5_PROXY` | SOCKS5 профиля (см. ниже); старые `SOCKS5_HOST/PORT/USER/PASS` работают при пустом `SOCKS5_PROXY` |
 | `EXPECTED_EXIT_COUNTRY`, `TZ`, `BOX_LOCALE` | согласованные страна выхода, часовой пояс и локаль профиля |
 | `BOX_HOSTNAME` | hostname; по умолчанию `desktop-XXXXXXX` создаётся при первом запуске и хранится в `~/.local/state/ai-box/profiles/ИМЯ/hostname`, не в env-файле; оба сервиса профиля получают его |
-| `GIT_NAME`, `GIT_EMAIL` | git-идентичность профиля; без них используется идентичность хоста |
 | `ALLOW_SHARED_PROXY` | `1` разрешает тот же SOCKS5, что у другого профиля того же агента |
 | `HOST_SSH_DIR` | каталог SSH хоста |
 | `COMPOSE_PROJECT` | имя Compose-проекта (по умолчанию `ai-box-ИМЯ`) |
@@ -136,7 +135,7 @@ mise exec -- java -version
 
 Системные locale/timezone настраиваются для обоих сервисов. Встроенный браузер не устанавливается. `BROWSER=true` и заглушки `xdg-open` отключают автооткрытие OAuth: скопируйте ссылку в свой внешний антидетект-браузер и верните код в CLI. Профиль браузера проект не меняет. `ai-box ИМЯ auth status` проверяет авторизацию.
 
-Состояние агента (home volume) сохраняет `.claude`, `.claude.json`, device ID, отдельную авторизацию `gh` и кеши. Хостовые Claude/GitHub credentials и credential helpers не монтируются. Git name/email берутся из `GIT_NAME`/`GIT_EMAIL` профиля, а без них — из текущих настроек пользователя на хосте; токены не копируются. Для отдельного входа GitHub запустите shell контейнера административной командой ниже и выполните `gh auth login --with-token` с вводом токена через stdin. Не передавайте токен в argv.
+Состояние агента (home volume) сохраняет `.claude`, `.claude.json`, device ID, отдельную авторизацию `gh` и кеши. Хостовые Claude/GitHub credentials и credential helpers не монтируются. Агент коммитит от имени и email, которые на хосте возвращает `git config user.name`/`user.email` в каталоге проекта (обычно глобальные настройки); токены не копируются. Настроек `GIT_NAME`/`GIT_EMAIL` больше нет: оставшиеся в профиле останавливают запуск. Для отдельного входа GitHub запустите shell контейнера административной командой ниже и выполните `gh auth login --with-token` с вводом токена через stdin. Не передавайте токен в argv.
 
 **Телеметрия Claude Code.** Контейнер задаёт `DISABLE_TELEMETRY`, `DISABLE_ERROR_REPORTING` и `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`. Дополнительно шлюз по умолчанию отвечает отказом на `datadoghq.com`, `browser-intake-us5-datadoghq.com` (по документации Claude Code это хосты необязательной телеметрии и отчётов об ошибках: `http-intake.logs.us5.datadoghq.com` входит в зону `datadoghq.com`, а `browser-intake-us5-datadoghq.com` — отдельный домен, поэтому указан отдельно), `sentry.io` и `statsig.anthropic.com` (их использовали прежние версии). `api.anthropic.com` тоже принимает события телеметрии, но он нужен для работы, поэтому закрыт только переменными. Фиксированных адресов телеметрии документация не называет, блокировка идёт по именам. Список меняется в `BLOCKED_DOMAINS` профиля, пустое значение отключает блокировку. Умолчание появилось позже профилей: профиль Claude Code без своего `BLOCKED_DOMAINS` теперь получает этот список. Список составлен по документации, а не по наблюдению за трафиком; наблюдение отложено (см. `CHECKS.md`).
 

@@ -393,14 +393,20 @@ class Launcher(unittest.TestCase):
         self.assertRegex(hostname, r'^desktop-[a-z0-9]{6,}$')
         self.assertEqual((state / 'hostname').read_text().strip(), hostname)
 
-    def test_git_identity_priority(self):
+    def test_agent_commits_with_the_host_git_identity(self):
         self.profile('plain')
         env = self.final_run(self.run_box('plain')[1])['env']
         self.assertEqual((env['GIT_AUTHOR_NAME'], env['GIT_AUTHOR_EMAIL']), ('Host Person', 'host@example.com'))
-        self.profile('own', proxy='socks5://u:p@203.0.113.2:1080', GIT_NAME="'Own Name'", GIT_EMAIL='own@example.com')
-        env = self.final_run(self.run_box('own')[1])['env']
-        self.assertEqual((env['GIT_AUTHOR_NAME'], env['GIT_AUTHOR_EMAIL']), ('Own Name', 'own@example.com'))
-        self.assertEqual((env['GIT_COMMITTER_NAME'], env['GIT_COMMITTER_EMAIL']), ('Own Name', 'own@example.com'))
+        self.assertEqual((env['GIT_COMMITTER_NAME'], env['GIT_COMMITTER_EMAIL']), ('Host Person', 'host@example.com'))
+
+    def test_removed_git_identity_settings_are_refused(self):
+        for key in ('GIT_NAME', 'GIT_EMAIL'):
+            self.profile('own', **{key: 'own'})
+            result, calls = self.run_box('own')
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(key, result.stderr)
+            self.assertIn('host git identity', result.stderr)
+            self.assertIsNone(self.final_run(calls))
 
     def test_session_import_only_for_claude(self):
         self.profile('agy1', agent='agy')

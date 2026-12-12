@@ -44,8 +44,6 @@ def settings(name='NAME'):
         Setting('TZ', 'Time zone of this profile.', default='Europe/Amsterdam'),
         Setting('BOX_LOCALE', 'Locale of this profile.', default='en_US.UTF-8'),
         Setting('BOX_HOSTNAME', 'Hostname. By default desktop-XXXXXXX is generated once and kept.', default=''),
-        Setting('GIT_NAME', 'Git author name; by default the host git identity is used.', default=''),
-        Setting('GIT_EMAIL', 'Git author email; by default the host git identity is used.', default=''),
         Setting('ALLOW_SHARED_PROXY', '1 allows the same SOCKS5 as another profile of the same agent.', default='0'),
         Setting('HOST_SSH_DIR', 'Host SSH directory mounted for the agent.', default='~/.ssh'),
         Setting('COMPOSE_PROJECT', 'Compose project name; set an old name to reuse its volumes.',

@@ -276,6 +276,10 @@ def launch(name, rest):
     if 'DEV_PORTS' in values:
         die(f'DEV_PORTS in {profile_file} was removed: ports opened by the agent are forwarded automatically; '
             'HOST_PORTS lists the host ports the agent may reach')
+    removed_git = [key for key in ('GIT_NAME', 'GIT_EMAIL') if key in values]
+    if removed_git:
+        die(f'{", ".join(removed_git)} in {profile_file} was removed: the agent always commits '
+            'with the host git identity; delete the setting')
     dollars = profiles.unquoted_dollar_keys(profile_file.read_text())
     if dollars:
         die(f'{", ".join(dollars)} in {profile_file} contains $ outside single quotes; '
@@ -318,8 +322,7 @@ def launch(name, rest):
     env['HOST_UID'] = os.environ.get('HOST_UID', str(os.getuid()))
     env['HOST_GID'] = os.environ.get('HOST_GID', str(os.getgid()))
     env['DOCKER_GID'] = os.environ.get('DOCKER_GID') or str(os.stat('/var/run/docker.sock').st_gid)
-    host_name, host_email = host_identity()
-    author, email = values.get('GIT_NAME') or host_name, values.get('GIT_EMAIL') or host_email
+    author, email = host_identity()
     env.update(GIT_AUTHOR_NAME=author, GIT_AUTHOR_EMAIL=email, GIT_COMMITTER_NAME=author, GIT_COMMITTER_EMAIL=email)
     env['BOX_HOSTNAME'] = values.get('BOX_HOSTNAME') or persistent_hostname(name)
     if not HOSTNAME_RE.fullmatch(env['BOX_HOSTNAME']):
