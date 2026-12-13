@@ -174,12 +174,12 @@ class Launcher(unittest.TestCase):
 
     def test_launch_writes_private_persistent_selected_proxy_config(self):
         node_file = self.tmp / 'node.yaml'
-        node_file.write_text('proxies:\n  - {name: hop, type: socks5, server: hop.example, port: 1080, username: user, password: private}\n')
+        node_file.write_text('proxies:\n  - {name: hop, type: socks5, server: hop.example, port: 1080, username: user, password: private, tls: true}\n')
         added = subprocess.run([str(self.link), '--add-proxy', str(node_file)], cwd=self.cwd, env=self.env(),
                                capture_output=True, text=True, timeout=10)
         self.assertEqual(added.returncode, 0, added.stderr)
         self.profile('work', PROXY_SUBSCRIPTION="'manual'", PROXY_NODE="'hop'")
-        result, calls = self.run_box('work')
+        result, calls = self.run_box('work', FAKE_DOH='{"Answer":[{"type":1,"data":"203.0.113.9"}]}')
         self.assertEqual(result.returncode, 37, result.stderr)
         config_path = Path(calls[0]['env']['PROFILE_PROXY_CONFIG'])
         self.assertEqual(config_path, self.state / 'ai-box' / 'profiles' / 'work' / 'proxies.json')
@@ -187,6 +187,8 @@ class Launcher(unittest.TestCase):
         self.assertEqual(config_path.parent.stat().st_mode & 0o777, 0o700)
         config = json.loads(config_path.read_text())
         self.assertEqual(config['proxies'][0]['name'], 'hop')
+        self.assertEqual(config['proxies'][0]['server'], '203.0.113.9')
+        self.assertEqual(config['proxies'][0]['servername'], 'hop.example')
         self.assertEqual(config['proxies'][0]['password'], 'private')
 
     def test_quiet_launch_hides_docker_chatter_and_keeps_agent_status(self):

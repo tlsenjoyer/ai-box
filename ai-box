@@ -2,6 +2,8 @@
 """ai-box: start one profile (one account of one agent) in its isolated environment."""
 import json
 import hashlib
+import importlib.util
+import ipaddress
 import os
 from pathlib import Path
 import re
@@ -240,6 +242,25 @@ def write_proxy_config(name, node):
     return directory / 'proxies.json'
 
 
+def pin_intermediate_proxy(node):
+    """Resolve an intermediate host on the host and keep its original TLS name, if needed."""
+    node = dict(node)
+    hostname = node['server']
+    try:
+        address = ipaddress.IPv4Address(hostname)
+    except ipaddress.AddressValueError:
+        gateway = profiles._gateway_config()
+        hostname = gateway._checked_hostname(hostname)
+        spec = importlib.util.spec_from_file_location('proxy_resolve', INFRA / 'proxy-resolve.py')
+        resolver = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(resolver)
+        address = min(resolver.lookup(hostname))
+        if node.get('tls') and not (node.get('servername') or node.get('sni')):
+            node['servername'] = hostname
+    node['server'] = str(address)
+    return node
+
+
 def start_port_forwarder(name, gateway_id):
     """Forward ports the profile starts listening on to the host loopback for the length of the session."""
     return subprocess.Popen([sys.executable, str(INFRA / 'portfwd.py'), 'bridge', '--container', gateway_id,
@@ -456,7 +477,8 @@ def launch(name, rest, force_build=False, verbose=False):
     project = env['COMPOSE_PROJECT']
     env['AGENT'] = agent
     env['WORKSPACE_DIR'], env['PROJECTS_DIR'] = workspace, projects_dir
-    env['PROFILE_PROXY_CONFIG'] = str(write_proxy_config(name, selected_node))
+    proxy_config_path = write_proxy_config(name, selected_node)
+    env['PROFILE_PROXY_CONFIG'] = str(proxy_config_path)
     env['HOST_SSH_DIR'] = expand_path(env['HOST_SSH_DIR'], 'HOST_SSH_DIR')
     env['HOST_UID'] = os.environ.get('HOST_UID', str(os.getuid()))
     env['HOST_GID'] = os.environ.get('HOST_GID', str(os.getgid()))
@@ -531,6 +553,12 @@ def launch(name, rest, force_build=False, verbose=False):
         # Compose config contains proxy credentials, so only its parsed address may leave this process.
         progress('Checking proxy and configuration')
         config = run(['config', '--format', 'json'], stdout=subprocess.PIPE, check=True).stdout
+        if selected_node:
+            try:
+                selected_node = pin_intermediate_proxy(selected_node)
+            except Exception:
+                die('intermediate proxy DNS lookup or address validation failed')
+            write_proxy_config(name, selected_node)
         resolved = subprocess.run([sys.executable, str(INFRA / 'proxy-resolve.py'), str(profile_file),
                                    running_proxy_ip(compose, env)],
                                   input=config, capture_output=True, env=env)

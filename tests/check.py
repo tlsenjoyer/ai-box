@@ -8,6 +8,7 @@ import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
+import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location('gateway_config', ROOT / 'gateway-config.py')
@@ -63,6 +64,28 @@ class Checks(unittest.TestCase):
         self.assertIn('udp: true', config)
         self.assertIn('MATCH,profile-egress', config)
         self.assertNotIn('allow-lan: true', config)
+
+    def test_mihomo_selected_intermediate_is_the_only_dialer_for_profile_exit(self):
+        node = {'name': 'profile-egress', 'type': 'socks5', 'server': 'hop.example', 'port': 1080,
+                'username': 'hop-user', 'password': 'hop-secret'}
+        config = yaml.safe_load(module.mihomo_config('203.0.113.1', 1080, 'exit-user', 'exit-secret', node))
+        self.assertEqual([proxy['name'] for proxy in config['proxies']],
+                         ['selected-intermediate', 'profile-egress'])
+        self.assertEqual(config['proxies'][1]['dialer-proxy'], 'selected-intermediate')
+        self.assertEqual(config['rules'], ['MATCH,profile-egress'])
+        self.assertEqual(config['proxies'][0]['password'], 'hop-secret')
+        self.assertEqual(config['proxies'][1]['password'], 'exit-secret')
+
+    def test_optional_proxy_config_file_has_no_fallback_for_invalid_selection(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'proxies.json'
+            path.write_text('{"proxies":[]}')
+            self.assertIsNone(module.intermediate_proxy({'MIHOMO_PROXY_CONFIG': str(path)}))
+            path.write_text('{"proxies":[{"name":"hop","type":"socks5","server":"203.0.113.2","port":1080}]}')
+            self.assertEqual(module.intermediate_proxy({'MIHOMO_PROXY_CONFIG': str(path)})['name'], 'hop')
+            path.write_text('{"proxies":[{},{}]}')
+            with self.assertRaisesRegex(ValueError, 'invalid selected intermediate proxy'):
+                module.intermediate_proxy({'MIHOMO_PROXY_CONFIG': str(path)})
 
     def test_host_ports_setting(self):
         self.assertEqual(module.host_ports({}), [])

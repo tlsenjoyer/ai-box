@@ -30,8 +30,8 @@ def main():
         nft('add element inet ai_guard country_allowed { tcp }\n')
         while True:
             time.sleep(3600)
-    config = Path('/run/country-curl.conf')
     deadline = 0
+    time.sleep(1)
     next_check = 0
     while True:
         now = time.monotonic()
@@ -40,8 +40,8 @@ def main():
             try:
                 result = subprocess.run(
                     ['setpriv', '--reuid=65532', '--regid=65532', '--clear-groups',
-                     '--bounding-set=-all', 'curl', '--config', str(config),
-                     '--noproxy', '', '--silent', '--fail', '--max-time', '10',
+                     '--bounding-set=-all', 'curl',
+                     '--noproxy', '*', '--silent', '--fail', '--max-time', '10',
                      '--max-filesize', '4096', 'https://1.1.1.1/cdn-cgi/trace'],
                     capture_output=True, timeout=12, check=True)
                 fields = dict(line.split('=', 1) for line in result.stdout.decode().splitlines() if '=' in line)
@@ -60,8 +60,8 @@ def main():
         if time.monotonic() >= deadline:
             nft('flush set inet ai_guard country_allowed\n')
             # Terminate existing SOCKS transports as well as blocking future TUN packets.
-            host, port = Path('/run/proxy-address').read_text().split()
-            subprocess.run(['ss', '-K', 'dst', host, 'dport', '=', port],
+            host, port, protocol = Path('/run/proxy-address').read_text().split()
+            subprocess.run(['ss', '-K', '-u' if protocol == 'udp' else '-t', 'dst', host, 'dport', '=', port],
                            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         time.sleep(1)
 

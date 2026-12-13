@@ -22,11 +22,13 @@ services:
       SOCKS5_PORT: ${SOCKS5_PORT:-}
       SOCKS5_USER: ${SOCKS5_USER:-}
       SOCKS5_PASS: ${SOCKS5_PASS:-}
+      MIHOMO_PROXY_CONFIG: ${PROFILE_PROXY_CONFIG:+/run/profile-proxies.json}
       LANG: ${BOX_LOCALE:?Start using ai-box}
       LC_ALL: ${BOX_LOCALE:?Start using ai-box}
       TZ: ${TZ:?Start using ai-box}
     volumes:
       - ./resolv.conf:/etc/resolv.conf:ro
+      - ${PROFILE_PROXY_CONFIG:-/dev/null}:/run/profile-proxies.json:ro
       - /usr/share/zoneinfo/${TZ:?Start using ai-box}:/etc/localtime:ro
     tmpfs: [/run, /tmp]
     read_only: true
