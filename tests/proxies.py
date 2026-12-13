@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
 """Public subscription import/update behavior."""
+import base64
 import json
 import os
+import pty
+import select
+import termios
 from pathlib import Path
 import subprocess
 import tempfile
@@ -26,6 +30,57 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
 
 class SubscriptionCLI(unittest.TestCase):
+    def test_bad_share_link_rejects_entire_refresh(self):
+        self.assertEqual(self.run_box('--import-subscription', 'work', self.url).returncode, 0)
+        path = self.config / 'ai-box' / 'proxies.json'
+        before = path.read_bytes()
+        first = 'hysteria2://secret@a.test:443#one'
+        for bad in ['bad', 'ss://secret@host:80#two', 'vless://wrong@a.test:443#two', first,
+                    'hysteria2://secret@a.test:443?fm=x#two', 'hysteria2://secret@a.test:443#bad%xx',
+                    'hysteria2://secret@a.test:443?sni=a&sni=b#two', 'hysteria2://secret@a.test:443?sni=invalid%20host#two']:
+            with self.subTest(bad=bad):
+                Handler.body = base64.b64encode((first + '\n' + bad).encode())
+                result = self.run_box('--update-subscription', 'work')
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn('secret', result.stderr + result.stdout)
+                self.assertEqual(path.read_bytes(), before)
+
+    def test_yaml_preserves_transport_but_drops_provider_routing(self):
+        Handler.body = b'''proxies:
+  - name: A
+    type: vless
+    server: x.test
+    port: 443
+    uuid: 11111111-2222-4333-8444-555555555555
+    network: xhttp
+    xhttp-opts: {path: /path, mode: auto, reuse-settings: {max-connections: "2"}}
+    routing-mark: 1
+    interface-name: eth0
+    dialer-proxy: DIRECT
+'''
+        result = self.run_box('--import-subscription', 'work', self.url)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        path = self.config / 'ai-box' / 'proxies.json'
+        node = json.loads(path.read_text())['subscriptions']['work']['nodes']['A']
+        self.assertEqual(node['xhttp-opts']['reuse-settings']['max-connections'], '2')
+        self.assertFalse({'routing-mark', 'interface-name', 'dialer-proxy'} & node.keys())
+
+    def test_base64_import_maps_only_supported_share_links(self):
+        links = ('vless://11111111-2222-4333-8444-555555555555@a.test:443?type=tcp&encryption=none'
+                 '&security=tls&sni=site.test&flow=xtls-rprx-vision&fp=chrome#A%20node\n'
+                 'hysteria2://p%40ss@b.test:8443?sni=b.test&obfs=salamander&obfs-password=private#B')
+        Handler.body = base64.b64encode(links.encode())
+        result = self.run_box('--import-subscription', 'work', self.url)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        path = self.config / 'ai-box' / 'proxies.json'
+        nodes = json.loads(path.read_text())['subscriptions']['work']['nodes']
+        self.assertEqual(nodes['A node']['servername'], 'site.test')
+        self.assertEqual(nodes['A node']['flow'], 'xtls-rprx-vision')
+        self.assertTrue(nodes['A node']['tls'])
+        self.assertEqual(nodes['B']['password'], 'p@ss')
+        self.assertEqual(nodes['B']['obfs-password'], 'private')
+        self.assertNotIn('private', result.stdout + result.stderr)
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
@@ -43,6 +98,72 @@ class SubscriptionCLI(unittest.TestCase):
         return subprocess.run([str(ROOT / 'ai-box'), *args], env={**os.environ,
             'XDG_CONFIG_HOME': str(self.config), 'XDG_STATE_HOME': str(self.state), 'EDITOR': 'true'},
             capture_output=True, text=True, timeout=10)
+
+    def menu(self, *steps):
+        master, slave = pty.openpty()
+        self.addCleanup(os.close, master)
+        self.addCleanup(os.close, slave)
+        before = termios.tcgetattr(slave)
+        with subprocess.Popen([str(ROOT / 'ai-box')], stdin=slave, stdout=slave, stderr=slave,
+                              start_new_session=True, env={**os.environ,
+                              'XDG_CONFIG_HOME': str(self.config), 'XDG_STATE_HOME': str(self.state)}) as box:
+            screen = b''
+            try:
+                for prompt, keys in steps:
+                    frame = b''
+                    while prompt not in frame:
+                        self.assertTrue(select.select([master], [], [], 3)[0], screen)
+                        chunk = os.read(master, 65536)
+                        frame += chunk
+                        screen += chunk
+                    os.write(master, keys)
+                code = box.wait(timeout=5)
+                while select.select([master], [], [], 0)[0]:
+                    screen += os.read(master, 65536)
+            finally:
+                box.kill()
+        self.assertEqual(termios.tcgetattr(slave), before)
+        self.assertNotIn(b'supersecret', screen)
+        self.assertNotIn(b'private', screen)
+        return code, screen
+
+    def test_select_same_named_node_by_source_and_cancel_reassignment(self):
+        self.assertEqual(self.run_box('--new', 'work', 'claude').returncode, 0)
+        for source in ('first', 'second'):
+            self.assertEqual(self.run_box('--import-subscription', source, self.url).returncode, 0)
+        code, screen = self.menu((b'> work', b'p'), (b'second/alpha', b'\x1b[B\r'))
+        self.assertEqual(code, 0, screen)
+        self.assertIn(b'first/alpha', screen)
+        self.assertIn('second/alpha  [work]', self.run_box('--list-proxies').stdout)
+        code, screen = self.menu((b'> work', b'p'), (b'second/alpha', b'jq'))
+        self.assertNotEqual(code, 0)
+        self.assertIn('second/alpha  [work]', self.run_box('--list-proxies').stdout)
+
+    def test_menu_add_manual_node(self):
+        self.assertEqual(self.run_box('--new', 'work', 'claude').returncode, 0)
+        yaml = Path(self.tmp.name) / 'node.yaml'
+        yaml.write_bytes(Handler.body)
+        code, screen = self.menu((b'> work', b'p'), (b'Add manual', b'\r'),
+                                 (b'YAML file', os.fsencode(yaml) + b'\r'))
+        self.assertEqual(code, 0, screen)
+        self.assertIn('manual/alpha', self.run_box('--list-proxies').stdout)
+
+    def test_menu_import_refresh_warning_and_replacement(self):
+        self.assertEqual(self.run_box('--new', 'work', 'claude').returncode, 0)
+        code, screen = self.menu((b'> work', b'p'), (b'Import subscription', b'j\r'),
+                                 (b'Subscription name', b'feed\r'),
+                                 (b'URL', self.url.encode() + b'\r'))
+        self.assertEqual(code, 0, screen)
+        self.assertEqual(self.run_box('--set-proxy', 'work', 'feed', 'alpha').returncode, 0)
+        Handler.body = Handler.body.replace(b'alpha', b'beta')
+        code, screen = self.menu((b'> work', b'p'), (b'Update subscription', b'k\r'),
+                                 (b'> feed', b'\r'))
+        self.assertEqual(code, 0, screen)
+        self.assertIn(b'warning: profile work uses removed node alpha', screen)
+        code, screen = self.menu((b'> work', b'p'), (b'feed/beta', b'\r'))
+        self.assertEqual(code, 0, screen)
+        self.assertIn(b'feed/alpha (missing)', screen)
+        self.assertIn('feed/beta  [work]', self.run_box('--list-proxies').stdout)
 
     def test_import_sanitizes_provider_policy_and_stores_url_privately(self):
         result = self.run_box('--import-subscription', 'work', self.url)
