@@ -19,8 +19,8 @@ listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 listener.bind(('0.0.0.0', 1080))
 listener.listen()
 while True:
-    client, _ = listener.accept()
-    print('accepted', flush=True)
+    client, peer = listener.accept()
+    print('accepted', peer[0], flush=True)
     with client:
         version, count = receive(client, 2)
         methods = receive(client, count)
