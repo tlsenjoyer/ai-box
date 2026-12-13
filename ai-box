@@ -126,7 +126,7 @@ def select_profile(entries):
     index = top = 0
     out = sys.stdout
     # Keep the whole frame (title + rows) within the terminal, scrolling when the list is taller.
-    visible = max(3, min(len(lines), shutil.get_terminal_size().lines - 3))
+    visible = min(len(lines), max(1, shutil.get_terminal_size().lines - 3))
 
     def draw(first):
         nonlocal top
