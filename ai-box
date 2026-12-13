@@ -83,6 +83,22 @@ def x11_clipboard_args(env):
     return args
 
 
+# Variables that tell programs what the host terminal can do (color depth, hyperlinks, key protocols).
+# Without them Docker sets TERM=xterm and agents fall back to 16 colors. The entrypoint replaces a TERM
+# the image has no terminfo for.
+TERMINAL_VARIABLES = ('TERM', 'COLORTERM', 'TERM_PROGRAM', 'TERM_PROGRAM_VERSION', 'WT_SESSION', 'VTE_VERSION')
+
+
+def terminal_args(env):
+    """Return Compose run args that pass the host terminal's identity to the agent."""
+    args = []
+    for name in TERMINAL_VARIABLES:
+        value = env.get(name, '').strip()
+        if value:
+            args.extend(['-e', f'{name}={value}'])
+    return args
+
+
 def configured_identity_agent():
     """Return the IdentityAgent path the host's SSH config resolves for an arbitrary host, or ''."""
     try:
@@ -863,7 +879,7 @@ def launch(name, rest, force_build=False, verbose=False, diagnostics=None, shell
             mount_args.extend(['-v', f'{host_path}:{container_path}:{mode}'])
         clipboard_args = x11_clipboard_args(os.environ)
         agent_socket_args = ssh_agent_args(os.environ, [m for m in mounts if os.path.exists(m[0])])
-        run_flags = [] if interactive else ['-T']
+        run_flags = terminal_args(os.environ) if interactive else ['-T']
         command = ['bash', *rest] if shell else [AGENT_COMMAND[agent], *rest]
         old = signal.signal(signal.SIGINT, signal.SIG_IGN)  # the agent owns Ctrl+C
         try:

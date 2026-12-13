@@ -251,6 +251,8 @@ mise use java@temurin-21
 
 **Копирование выделения мышью.** Ядро WSL2 называется `…-microsoft-standard-WSL2`, поэтому Claude Code в контейнере считает, что работает в WSL, и копирует выделенный текст через `powershell.exe`. В образе вместо него лежит `powershell-clipboard.sh`: он передаёт в `xclip` только два вызова Claude Code (`Set-Clipboard` и `Get-Clipboard -Raw`), а на всё остальное отвечает, что PowerShell недоступен. Работает при проброшенном X11/WSLg (см. выше). Если после обновления Claude Code копирование снова пропало, сверьте строки скриптов в `tests/integrations.py` с новой версией.
 
+**Цвета терминала.** При интерактивном запуске `ai-box` передаёт в контейнер `TERM`, `COLORTERM`, `TERM_PROGRAM`, `TERM_PROGRAM_VERSION`, `WT_SESSION` и `VTE_VERSION` хоста. Без них Docker ставит `TERM=xterm`, агенты переходят на 16 цветов, и, например, маскот Claude Code становится базовым зелёным цветом терминала. Если для `TERM` хоста в образе нет terminfo, entrypoint заменяет его на `xterm-256color`.
+
 ### Antigravity CLI
 
 Профиль с `AGENT=agy` запускает Antigravity CLI в том же образе. Импорт сессий для него не поддерживается.

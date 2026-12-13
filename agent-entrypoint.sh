@@ -7,6 +7,10 @@ done
 # shellcheck source=ensure-locale.sh
 source "$(dirname "$0")/ensure-locale.sh"
 ensure_locale "${HOME:-/tmp}/.cache/ai-box/locale"
+# ai-box passes the host TERM; keep it only when this image can describe that terminal.
+if [[ -n "${TERM:-}" ]] && ! infocmp "$TERM" >/dev/null 2>&1; then
+    export TERM=xterm-256color
+fi
 if [[ -d /run/session-import ]]; then
     python3 /usr/local/lib/ai-box/session-import.py --install /run/session-import
 fi

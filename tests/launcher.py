@@ -138,7 +138,8 @@ if sys.argv[1:2] == ['display-message']:
                 'CALLS': str(self.calls), 'EDITOR': str(self.bin / 'editor'), 'VISUAL': '',
                 'FAKE_DOH': '', 'TMUX': '', 'TMUX_PANE': '',
                 'DISPLAY': '', 'XAUTHORITY': '', 'AI_BOX_X11_DIR': str(self.tmp / 'x11'),
-                'SSH_AUTH_SOCK': '', 'FAKE_IDENTITY_AGENT': '', **extra}
+                'SSH_AUTH_SOCK': '', 'FAKE_IDENTITY_AGENT': '', 'TERM': '', 'COLORTERM': '', 'TERM_PROGRAM': '',
+                'TERM_PROGRAM_VERSION': '', 'WT_SESSION': '', 'VTE_VERSION': '', **extra}
 
     def run_box(self, *args, **extra):
         self.calls.unlink(missing_ok=True)
@@ -342,7 +343,8 @@ if sys.argv[1:2] == ['display-message']:
         if pid == 0:
             os.chdir(self.cwd)
             os.execve(str(self.link), [str(self.link), 'work', '--flag', 'kept'],
-                      self.env(FAKE_AGENT_OUTPUT='agent started', FAKE_RUN_DELAY='0.2'))
+                      self.env(FAKE_AGENT_OUTPUT='agent started', FAKE_RUN_DELAY='0.2', TERM='xterm-256color',
+                               COLORTERM='truecolor', WT_SESSION='fixture-session', TERM_PROGRAM=''))
         screen = bytearray()
         deadline = time.time() + 15
         while time.time() < deadline:
@@ -367,6 +369,10 @@ if sys.argv[1:2] == ['display-message']:
         run_argv = self.final_run(self.read_calls())['argv']
         self.assertNotIn('-T', run_argv)
         self.assertEqual(run_argv[-3:], ['claude', '--flag', 'kept'])
+        # The host terminal's identity replaces Docker's TERM=xterm, so agents keep 256/truecolor output.
+        for value in ('TERM=xterm-256color', 'COLORTERM=truecolor', 'WT_SESSION=fixture-session'):
+            self.assertIn(value, run_argv)
+        self.assertFalse(any(a.startswith('TERM_PROGRAM=') for a in run_argv))
 
     def test_build_is_skipped_after_success_and_forced_by_option(self):
         self.profile('work')
