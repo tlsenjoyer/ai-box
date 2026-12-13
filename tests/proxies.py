@@ -30,6 +30,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
 
 class SubscriptionCLI(unittest.TestCase):
+    def test_invalid_yaml_node_preserves_last_good_subscription(self):
+        self.assertEqual(self.run_box('--import-subscription', 'work', self.url).returncode, 0)
+        path = self.config / 'ai-box' / 'proxies.json'
+        before = path.read_bytes()
+        for fields in ('type: vless, uuid: bad', 'type: hysteria2, password: [private]',
+                       'type: socks5, tls: "false"', 'type: socks5, username: {bad: secret}',
+                       'type: socks5, server: bad, server: new'):
+            Handler.body = f'proxies: [{{name: A, server: hop.test, port: 443, {fields}}}]'.encode()
+            result = self.run_box('--update-subscription', 'work')
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(path.read_bytes(), before)
+
     def test_bad_share_link_rejects_entire_refresh(self):
         self.assertEqual(self.run_box('--import-subscription', 'work', self.url).returncode, 0)
         path = self.config / 'ai-box' / 'proxies.json'
