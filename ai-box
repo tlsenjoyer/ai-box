@@ -29,6 +29,10 @@ USAGE = '''usage:
   ai-box --new PROFILE AGENT   create a profile from the template (AGENT: claude or agy)
   ai-box --import-subscription NAME URL   import or replace a Mihomo subscription
   ai-box --update-subscription NAME       refresh a saved subscription
+  ai-box --add-proxy MIHOMO_YAML         add manual node(s) from a YAML file
+  ai-box --list-proxies                  list catalog node names
+  ai-box --set-proxy PROFILE SOURCE NODE assign an intermediate proxy
+  ai-box --clear-proxy PROFILE           remove the intermediate proxy assignment
   ai-box --down PROFILE        stop the profile's gateway and network; volumes are kept
   ai-box --ports               show active and waiting port forwards of all running profiles'''
 
@@ -260,6 +264,45 @@ def subscription_command(name, url=None):
     return 0
 
 
+def proxy_catalog_command(command, *args):
+    import proxies
+    try:
+        if command == 'add':
+            nodes = proxies.parse_proxies(Path(args[0]).read_text())
+            proxies.add_manual_nodes(nodes)
+            print('added manual proxy node(s): ' + ', '.join(sorted(nodes)))
+        elif command == 'list':
+            catalog = proxies.load_catalog()
+            for source in ('manual', *sorted(catalog['subscriptions'])):
+                nodes = catalog['manual'] if source == 'manual' else catalog['subscriptions'][source]['nodes']
+                for node in sorted(nodes):
+                    print(f'{source}/{node}')
+        elif command == 'assign':
+            profile, source, node = args
+            path = profiles.profiles_dir() / f'{profile}.env'
+            if not profiles.NAME_RE.fullmatch(profile) or not path.is_file():
+                raise ValueError(f'profile {profile} not found')
+            catalog = proxies.load_catalog()
+            nodes = catalog['manual'] if source == 'manual' else catalog['subscriptions'].get(source, {}).get('nodes', {})
+            if node not in nodes:
+                raise ValueError(f'proxy node {source}/{node} not found')
+            if "'" in source or "'" in node:
+                raise ValueError('proxy source and node names cannot contain a single quote')
+            text = path.read_text()
+            text = re.sub(r'(?m)^\s*(?:PROXY_SUBSCRIPTION|PROXY_NODE)=.*(?:\n|$)', '', text)
+            path.write_text(text.rstrip() + f"\nPROXY_SUBSCRIPTION='{source}'\nPROXY_NODE='{node}'\n")
+        else:
+            profile, = args
+            path = profiles.profiles_dir() / f'{profile}.env'
+            if not profiles.NAME_RE.fullmatch(profile) or not path.is_file():
+                raise ValueError(f'profile {profile} not found')
+            text = re.sub(r'(?m)^\s*(?:PROXY_SUBSCRIPTION|PROXY_NODE)=.*(?:\n|$)', '', path.read_text())
+            path.write_text(text)
+    except (OSError, ValueError, IndexError) as error:
+        die(str(error))
+    return 0
+
+
 def running_proxy_ip(compose, env):
     """Address the already-running gateway is pinned to, if any (never printed)."""
     ids = subprocess.run([*compose, 'ps', '-q', 'vpn-gateway'], capture_output=True, text=True, env=env).stdout.split()
@@ -345,6 +388,18 @@ def launch(name, rest, force_build=False):
         die(f'AGENT must be one of {", ".join(profiles.AGENTS)} in {profile_file}')
     if not values.get('PROJECTS_DIR'):
         die(f'PROJECTS_DIR is not set in {profile_file}')
+    source, node = values.get('PROXY_SUBSCRIPTION', ''), values.get('PROXY_NODE', '')
+    if bool(source) != bool(node):
+        die(f'PROXY_SUBSCRIPTION and PROXY_NODE must both be set in {profile_file}')
+    if source:
+        import proxies
+        try:
+            catalog = proxies.load_catalog()
+            nodes = catalog['manual'] if source == 'manual' else catalog['subscriptions'].get(source, {}).get('nodes', {})
+        except ValueError as error:
+            die(str(error))
+        if node not in nodes:
+            die(f'intermediate proxy {source}/{node} is missing; choose a replacement with: ai-box --set-proxy {name} SOURCE NODE')
     projects_dir = expand_path(values['PROJECTS_DIR'], 'PROJECTS_DIR')
     workspace = os.getcwd()
     check_not_home(projects_dir, 'PROJECTS_DIR')
@@ -469,6 +524,22 @@ def main(argv):
         if len(args) != 2:
             die('usage: ai-box --update-subscription NAME')
         return subscription_command(args[1])
+    if args[0] == '--add-proxy':
+        if len(args) != 2:
+            die('usage: ai-box --add-proxy MIHOMO_YAML')
+        return proxy_catalog_command('add', args[1])
+    if args[0] == '--list-proxies':
+        if len(args) != 1:
+            die('usage: ai-box --list-proxies')
+        return proxy_catalog_command('list')
+    if args[0] == '--set-proxy':
+        if len(args) != 4:
+            die('usage: ai-box --set-proxy PROFILE SOURCE NODE')
+        return proxy_catalog_command('assign', *args[1:])
+    if args[0] == '--clear-proxy':
+        if len(args) != 2:
+            die('usage: ai-box --clear-proxy PROFILE')
+        return proxy_catalog_command('clear', args[1])
     if args[0] == '--down':
         if len(args) != 2:
             die('usage: ai-box --down PROFILE')

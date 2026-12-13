@@ -39,7 +39,7 @@ class SubscriptionCLI(unittest.TestCase):
 
     def run_box(self, *args):
         return subprocess.run([str(ROOT / 'ai-box'), *args], env={**os.environ,
-            'XDG_CONFIG_HOME': str(self.config), 'XDG_STATE_HOME': str(self.state)},
+            'XDG_CONFIG_HOME': str(self.config), 'XDG_STATE_HOME': str(self.state), 'EDITOR': 'true'},
             capture_output=True, text=True, timeout=10)
 
     def test_import_sanitizes_provider_policy_and_stores_url_privately(self):
@@ -76,6 +76,32 @@ class SubscriptionCLI(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(path.read_bytes(), before)
         self.assertNotIn('private', result.stdout + result.stderr)
+
+    def test_add_list_assign_and_clear_manual_proxy(self):
+        yaml = Path(self.tmp.name) / 'node.yaml'
+        yaml.write_text('proxies:\n  - {name: local-hop, type: socks5, server: hop.test, port: 1080, username: u, password: secret}\n')
+        self.assertEqual(self.run_box('--new', 'work', 'claude').returncode, 0)
+        self.assertEqual(self.run_box('--add-proxy', str(yaml)).returncode, 0)
+        result = self.run_box('--list-proxies')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('manual/local-hop', result.stdout)
+        self.assertNotIn('secret', result.stdout + result.stderr)
+        self.assertEqual(self.run_box('--set-proxy', 'work', 'manual', 'local-hop').returncode, 0)
+        profile = (self.config / 'ai-box' / 'profiles' / 'work.env').read_text()
+        self.assertIn("PROXY_SUBSCRIPTION='manual'", profile)
+        self.assertIn("PROXY_NODE='local-hop'", profile)
+        self.assertEqual(self.run_box('--clear-proxy', 'work').returncode, 0)
+        profile = (self.config / 'ai-box' / 'profiles' / 'work.env').read_text()
+        self.assertNotIn('\nPROXY_SUBSCRIPTION=', profile)
+
+    def test_selected_missing_node_fails_before_docker(self):
+        self.assertEqual(self.run_box('--new', 'work', 'claude').returncode, 0)
+        profile = self.config / 'ai-box' / 'profiles' / 'work.env'
+        profile.write_text(profile.read_text() + 'PROXY_SUBSCRIPTION=missing\nPROXY_NODE=gone\n')
+        result = self.run_box('work')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('missing/gone', result.stderr)
+        self.assertNotIn('SOCKS5', result.stderr)
 
 
 if __name__ == '__main__':

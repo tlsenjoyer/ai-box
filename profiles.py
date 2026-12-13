@@ -40,6 +40,8 @@ def settings(name='NAME'):
         Setting('SOCKS5_PORT', 'Legacy split form: port.'),
         Setting('SOCKS5_USER', 'Legacy split form: user.'),
         Setting('SOCKS5_PASS', 'Legacy split form: password.'),
+        Setting('PROXY_SUBSCRIPTION', 'Selected intermediate proxy catalog source.'),
+        Setting('PROXY_NODE', 'Selected intermediate proxy node name.'),
         Setting('EXPECTED_EXIT_COUNTRY', 'ISO 3166-1 alpha-2 exit country; empty disables the check.', default=''),
         Setting('TZ', 'Time zone of this profile.', default='Europe/Amsterdam'),
         Setting('BOX_LOCALE', 'Locale of this profile.', default='en_US.UTF-8'),
