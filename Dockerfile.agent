@@ -115,6 +115,7 @@ COPY session-import.py /usr/local/lib/ai-box/session-import.py
 COPY host-bridge.py /usr/local/lib/ai-box/host-bridge.py
 RUN chmod +x /usr/local/lib/ai-box/host-bridge.py \
     && for tool in host-connect ping orca; do ln -sf /usr/local/lib/ai-box/host-bridge.py /usr/local/bin/$tool; done
+RUN rm -f /etc/localtime && cp /usr/share/zoneinfo/Etc/UTC /etc/localtime
 COPY ensure-locale.sh /usr/local/bin/ensure-locale.sh
 COPY agent-entrypoint.sh /usr/local/bin/agent-entrypoint
 USER agent

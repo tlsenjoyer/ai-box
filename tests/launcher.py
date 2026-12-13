@@ -23,7 +23,9 @@ WATCH = ['WORKSPACE_DIR', 'SOCKS5_RESOLVED_IP', 'BOX_HOSTNAME', 'GIT_AUTHOR_NAME
 FAKE_DOCKER = '''#!/usr/bin/env python3
 import json, os, sys, time
 argv = sys.argv[1:]
-record = {'argv': argv, 'env': {k: os.environ.get(k) for k in %r}}
+tz_path = os.path.join(os.environ.get('HOST_BRIDGE_DIR', ''), 'timezone')
+tz_text = open(tz_path).read() if os.environ.get('HOST_BRIDGE_DIR') and os.path.isfile(tz_path) else None
+record = {'argv': argv, 'env': {k: os.environ.get(k) for k in %r}, 'timezone': tz_text}
 with open(os.environ['CALLS'], 'a') as f:
     f.write(json.dumps(record) + '\\n')
 if 'config' in argv and '--format' in argv:
@@ -1344,6 +1346,12 @@ if sys.argv[1:2] == ['display-message']:
                 run = self.final_run(calls)
                 self.assertFalse(any('/tmp/.X11-unix' in m for m in self.run_mounts(run)), run['argv'])
                 self.assertFalse(any(a.startswith('DISPLAY=') for a in run['argv']), run['argv'])
+
+    def test_timezone_file_written_for_agent(self):
+        self.profile('work')
+        self.assertEqual(self.final_run(self.run_box('work')[1])['timezone'], 'Europe/Amsterdam\n')
+        self.profile('work', TZ='America/New_York')
+        self.assertEqual(self.final_run(self.run_box('work')[1])['timezone'], 'America/New_York\n')
 
     def test_selector_cancel(self):
         self.selector_profiles()

@@ -17,5 +17,6 @@ RUN test "$(uname -m)" = x86_64 \
     && mihomo -v | grep -Fq "$MIHOMO_VERSION"
 COPY ensure-locale.sh entrypoint.sh gateway-config.py country-guard.py portfwd.py mihomo-run.py /usr/local/bin/
 COPY unbound.conf /etc/unbound/gateway.conf
+RUN rm -f /etc/localtime && cp /usr/share/zoneinfo/Etc/UTC /etc/localtime && rm -f /etc/timezone
 ENV LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8
 ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]

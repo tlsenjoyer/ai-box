@@ -696,6 +696,9 @@ def launch(name, rest, force_build=False, verbose=False, diagnostics=None, shell
 
     bridge_dir = Path(tempfile.mkdtemp(prefix='ai-box-host.'))
     env['HOST_BRIDGE_DIR'] = str(bridge_dir)
+    timezone_file = bridge_dir / 'timezone'
+    timezone_file.write_text(env['TZ'] + '\n')
+    os.chmod(timezone_file, 0o644)
     env.setdefault('AI_BOX_ORCA', '')
     bridge = forwarder = None
     tty = sys.stderr.isatty() and sys.stdout.isatty()

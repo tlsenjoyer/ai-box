@@ -135,6 +135,10 @@ class Checks(unittest.TestCase):
             agent_volumes = config_data['services']['agent']['volumes']
             self.assertTrue(any(v.get('source') == 'agent-home' and v.get('target') == '/home/agent'
                                 for v in agent_volumes), agent_volumes)
+            self.assertTrue(any(v.get('target') == '/etc/localtime' and v.get('read_only') is True
+                                for v in agent_volumes), agent_volumes)
+            self.assertTrue(any(str(v.get('source', '')).endswith('/timezone') and v.get('target') == '/etc/timezone'
+                                and v.get('read_only') is True for v in agent_volumes), agent_volumes)
             self.assertFalse(any('/home/claude' in str(v) or 'claude-home' in str(v)
                                  for v in agent_volumes), agent_volumes)
         self.assertEqual(len(images), 1)

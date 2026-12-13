@@ -25,4 +25,8 @@ route=$(ip -4 route get 1.1.1.1)
 test "$(cat /proc/sys/net/ipv6/conf/all/disable_ipv6)" = 1
 test -r /tmp/locale/nl_NL.UTF-8/LC_CTYPE
 LOCPATH=/tmp/locale python3 -c 'import locale; locale.setlocale(locale.LC_ALL, "nl_NL.UTF-8")'
+test -f /etc/localtime && test ! -L /etc/localtime
+test ! -e /etc/timezone
+test "$(TZ=UTC date +%Z)" = UTC
+test "$(TZ=Etc/UTC date +%Z)" = UTC
 printf 'PASS: gateway starts, unprivileged Mihomo receives the TUN fd, protected route uses TUN, IPv6 disabled, custom locale active\n'

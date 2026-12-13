@@ -82,6 +82,7 @@ services:
       - mise-data:/opt/mise
       - ./resolv.conf:/etc/resolv.conf:ro
       - /usr/share/zoneinfo/${TZ:?Start using ai-box}:/etc/localtime:ro
+      - ${HOST_BRIDGE_DIR:?Start using ai-box}/timezone:/etc/timezone:ro
     stdin_open: true
     tty: true
 volumes:

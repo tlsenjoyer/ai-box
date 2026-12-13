@@ -24,6 +24,9 @@ version=$(claude --version)
 test -f /opt/claude/.clawgod/cli.cjs
 test -x /opt/claude/.local/bin/claude.orig
 test "$(locale charmap)" = UTF-8
+test -f /etc/localtime && test ! -L /etc/localtime
+test "$(TZ=UTC date +%Z)" = UTC
+test "$(TZ=Etc/UTC date +%Z)" = UTC
 scratch=$(mktemp -d)
 trap 'rm -rf -- "$scratch"' EXIT
 # Custom non-default BOX_LOCALE is generated on demand via LOCPATH as non-root.
