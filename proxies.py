@@ -150,7 +150,7 @@ def _fetch(url):
     if parsed.scheme not in ('https', 'http') or not parsed.hostname or parsed.username or parsed.password:
         raise ValueError('subscription URL must be HTTP or HTTPS without embedded credentials')
     try:
-        with urlopen(Request(url, headers={'User-Agent': 'ai-box'}), timeout=20) as response:
+        with urlopen(Request(url, headers={'User-Agent': 'mihomo'}), timeout=20) as response:
             if response.status != 200:
                 raise ValueError('subscription download failed')
             data = response.read(5 * 1024 * 1024 + 1)
