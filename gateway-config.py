@@ -4,6 +4,8 @@ import ipaddress
 import json
 import os
 import re
+import socket
+import sys
 from pathlib import Path
 from urllib.parse import quote, unquote, urlsplit
 
@@ -159,6 +161,23 @@ def unbound_refusals(domains):
     return ''.join(f'local-zone: "{domain}." always_refuse\n' for domain in domains)
 
 
+def check_route():
+    host, port, proxy = config(os.environ)
+    user, password = (part.encode() for part in _parse(proxy)[2:])
+    print('Configuration: ok', flush=True)
+    try:
+        with socket.create_connection((host, port), timeout=5) as conn:
+            conn.sendall(b'\x05\x01\x02')
+            if conn.recv(2, socket.MSG_WAITALL) != b'\x05\x02':
+                raise ConnectionError
+            conn.sendall(b'\x01' + bytes([len(user)]) + user + bytes([len(password)]) + password)
+            if conn.recv(2, socket.MSG_WAITALL) != b'\x01\x00':
+                raise ConnectionError
+    except OSError:
+        raise SystemExit(1) from None
+    print('SOCKS5: ok', flush=True)
+
+
 def main():
     try:
         host, port, proxy = config(os.environ)
@@ -193,5 +212,11 @@ def main():
         stream.write(route)
     path.chmod(0o600)
     os.chown(path, 65532, 65532)
+
+
+
 if __name__ == '__main__':
-    main()
+    if sys.argv[1:] == ['--check']:
+        check_route()
+    else:
+        main()

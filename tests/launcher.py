@@ -33,11 +33,17 @@ if 'config' in argv and '--format' in argv:
     if os.environ.get('FAKE_PROXY'):
         env['SOCKS5_PROXY'] = os.environ['FAKE_PROXY']
     print(json.dumps({'services': {'vpn-gateway': {'environment': env, 'image': 'ai-box-vpn-gateway', 'build': {'context': '.', 'dockerfile': 'Dockerfile.gateway'}}, 'agent': {'image': 'ai-box-agent', 'build': {'context': '.', 'dockerfile': 'Dockerfile.agent', 'args': {'HOST_UID': os.environ.get('HOST_UID', '1000'), 'HOST_GID': os.environ.get('HOST_GID', '1000')}}}}}))
+if 'up' in argv and os.environ.get('FAKE_UNHEALTHY'):
+    sys.exit(1)
 if 'ps' in argv: print('gateway-id')
 if 'inspect' in argv: print(os.environ.get('FAKE_INSPECT', ''))
 if 'image' in argv and 'inspect' in argv:
     if os.environ.get('FAKE_IMAGES') == 'missing' and not any('"build"' in line for line in open(os.environ['CALLS'])): sys.exit(1)
     print('sha256:fake-image')
+if 'run' in argv and 'vpn-gateway' in argv:
+    print('password=secret https://provider.example/token', file=sys.stderr)
+    print(os.environ['FAKE_CHECK'])
+    sys.exit(0)
 if 'run' in argv:
     print(os.environ.get('FAKE_AGENT_OUTPUT', ''))
     time.sleep(float(os.environ.get('FAKE_RUN_DELAY', '0')))
@@ -103,6 +109,31 @@ class Launcher(unittest.TestCase):
     def final_run(self, calls):
         runs = [c for c in calls if 'run' in c['argv']]
         return runs[-1] if runs else None
+
+    def test_check_invalid_settings(self):
+        self.profile('work', proxy='socks5://secret:private@bad')
+        result, calls = self.run_box('--check', 'work')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stdout.splitlines(), ['Configuration: failed', 'Intermediate: skipped',
+                         'SOCKS5: skipped', 'DNS: skipped', 'Country: skipped'])
+        self.assertNotIn('private', result.stdout + result.stderr)
+        self.assertIsNone(self.final_run(calls))
+
+    def test_check_direct_route(self):
+        self.profile('work')
+        result, calls = self.run_box('--verbose', '--check', 'work', FAKE_CHECK='Configuration: ok\nSOCKS5: ok\nDNS: ok')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.splitlines(), ['Configuration: ok', 'Intermediate: skipped',
+                         'SOCKS5: ok', 'DNS: ok', 'Country: skipped'])
+        self.assertNotIn('secret', result.stderr + result.stdout)
+        self.assertNotIn('provider.example', result.stderr + result.stdout)
+        self.assertFalse(any('up' in c['argv'] or 'agent' in c['argv'] for c in calls))
+
+    def test_gateway_failure_suggests_check(self):
+        self.profile('work')
+        result, _ = self.run_box('work', FAKE_UNHEALTHY='yes')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('ai-box --check work', result.stderr)
 
     # --- stopping ------------------------------------------------------------
     def test_down_stops_the_profile_project_without_other_settings(self):

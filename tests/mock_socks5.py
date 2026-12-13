@@ -33,6 +33,8 @@ while True:
             client.sendall(b'\x01\x01')
             continue
         client.sendall(b'\x01\x00')
+        if not client.recv(1, socket.MSG_PEEK):
+            continue  # --check verifies authentication before checking DNS via TUN.
         version, command, _, address_type = receive(client, 4)
         if address_type == 1:
             address = socket.inet_ntoa(receive(client, 4))

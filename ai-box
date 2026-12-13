@@ -26,6 +26,7 @@ AGENT_COMMAND = {'claude': 'claude', 'agy': 'agy'}
 USAGE = '''usage:
   ai-box                       choose a profile from a list
   ai-box PROFILE [ARGS...]     start the profile; ARGS go to its agent
+  ai-box --check PROFILE       diagnose the configured route without starting the agent
   ai-box --verbose PROFILE     show launch details
   ai-box --build PROFILE       rebuild images before starting the profile
   ai-box PROFILE --import-sessions [ARGS...]   (Claude Code profiles only)
@@ -222,12 +223,13 @@ def ports_state_file(name):
     return profiles.state_dir() / 'profiles' / name / 'ports.json'
 
 
-def write_proxy_config(name, node):
+def write_proxy_config(name, node, directory=None):
     """Persist the selected sanitized node for a gateway's read-only bind mount."""
-    directory = profiles.state_dir() / 'profiles' / name
-    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-    for path in (directory.parent.parent, directory.parent, directory):
-        path.chmod(0o700)
+    if directory is None:
+        directory = profiles.state_dir() / 'profiles' / name
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        for path in (directory.parent.parent, directory.parent, directory):
+            path.chmod(0o700)
     descriptor, temporary = tempfile.mkstemp(prefix='.proxy-config-', dir=directory)
     try:
         os.fchmod(descriptor, 0o600)
@@ -406,7 +408,29 @@ def build_images(compose, env, force=False, verbose=False, progress=print, run=N
     state.write_text(json.dumps(previous))
 
 
-def launch(name, rest, force_build=False, verbose=False):
+def check_profile(name):
+    statuses = dict.fromkeys(('Configuration', 'Intermediate', 'SOCKS5', 'DNS', 'Country'), 'skipped')
+    statuses['Configuration'] = 'failed'
+    try:
+        with tempfile.TemporaryDirectory(prefix='ai-box-check.') as directory:
+            result = launch(name, [], diagnostics=Path(directory))
+            if isinstance(result, subprocess.CompletedProcess):
+                # Compose can echo credentials on either stream. Accept only known stage results.
+                for line in result.stdout.splitlines():
+                    stage, _, status = line.partition(b': ')
+                    if stage.decode(errors='replace') in statuses and status in (b'ok', b'failed'):
+                        statuses[stage.decode()] = status.decode()
+                code = result.returncode or int('failed' in statuses.values())
+            else:
+                code = 1
+    except (SystemExit, OSError, ValueError):
+        code = 1
+    for stage, status in statuses.items():
+        print(f'{stage}: {status}')
+    return code
+
+
+def launch(name, rest, force_build=False, verbose=False, diagnostics=None):
     everyone = profiles.load_all()
     profile_file = profiles.profiles_dir() / f'{name}.env'
     if name not in everyone:
@@ -477,7 +501,7 @@ def launch(name, rest, force_build=False, verbose=False):
     project = env['COMPOSE_PROJECT']
     env['AGENT'] = agent
     env['WORKSPACE_DIR'], env['PROJECTS_DIR'] = workspace, projects_dir
-    proxy_config_path = write_proxy_config(name, selected_node)
+    proxy_config_path = write_proxy_config(name, selected_node, diagnostics)
     env['PROFILE_PROXY_CONFIG'] = str(proxy_config_path)
     env['HOST_SSH_DIR'] = expand_path(env['HOST_SSH_DIR'], 'HOST_SSH_DIR')
     env['HOST_UID'] = os.environ.get('HOST_UID', str(os.getuid()))
@@ -535,7 +559,8 @@ def launch(name, rest, force_build=False, verbose=False):
                 process.wait()
         subprocess.run(['rm', '-rf', '--', str(bridge_dir)])
     try:
-        bridge = start_host_bridge(bridge_dir)
+        if diagnostics is None:
+            bridge = start_host_bridge(bridge_dir)
         import_args = []
         if import_sessions:
             sources = [str(Path.home() / '.claude' / 'projects')]
@@ -557,17 +582,23 @@ def launch(name, rest, force_build=False, verbose=False):
             try:
                 selected_node = pin_intermediate_proxy(selected_node)
             except Exception:
-                die('intermediate proxy DNS lookup or address validation failed')
-            write_proxy_config(name, selected_node)
+                hint = f'. Try ai-box --check {name}' if diagnostics is None else ''
+                die('intermediate proxy DNS lookup or address validation failed' + hint)
+            write_proxy_config(name, selected_node, diagnostics)
         resolved = subprocess.run([sys.executable, str(INFRA / 'proxy-resolve.py'), str(profile_file),
                                    running_proxy_ip(compose, env)],
                                   input=config, capture_output=True, env=env)
         if resolved.returncode != 0:
             sys.stderr.write(resolved.stderr.decode())
+            if diagnostics is None:
+                print(f'Try ai-box --check {name}', file=sys.stderr)
             print(f'ai-box: {stage} failed', file=sys.stderr)
             return 1
         env['SOCKS5_RESOLVED_IP'] = resolved.stdout.decode().strip()
         run(['config', '--quiet'], check=True)
+        if diagnostics is not None:
+            return run(['run', '--build', '--rm', '--no-deps', '-T', '-e', 'AI_BOX_CHECK=1', 'vpn-gateway'],
+                       capture_output=True)
         build_images(compose, env, force_build, verbose, progress, run)
         progress('Starting gateway')
         run(['up', '-d', '--wait', 'vpn-gateway'], check=True)
@@ -583,10 +614,12 @@ def launch(name, rest, force_build=False, verbose=False):
         finally:
             signal.signal(signal.SIGINT, old)
     except subprocess.CalledProcessError as error:
-        if error.stderr:
+        if diagnostics is None and error.stderr:
             sys.stderr.write(redact(error.stderr.decode(errors='replace')))
         if stage:
             print(f'ai-box: {stage} failed', file=sys.stderr)
+        if stage == 'Starting gateway':
+            print(f'Try ai-box --check {name}', file=sys.stderr)
         return error.returncode or 1
     finally:
         if tty:
@@ -609,6 +642,10 @@ def main(argv):
         args = args[1:]
         if not args:
             die('usage: ai-box --verbose PROFILE [ARGS...]')
+    if args[0] == '--check':
+        if len(args) != 2:
+            die('usage: ai-box --check PROFILE')
+        return check_profile(args[1])
     if args[0] == '--build':
         if len(args) < 2:
             die('usage: ai-box --build PROFILE [ARGS...]')

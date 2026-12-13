@@ -80,6 +80,20 @@ unbound -d -c /etc/unbound/gateway.conf &
 dns_pid=$!
 printf '%s\n' "$mihomo_pid" > /run/mihomo.pid
 printf '%s\n' "$dns_pid" > /run/dns.pid
+if [[ ${AI_BOX_CHECK:-} == 1 ]]; then
+    if ! setpriv --reuid=65532 --regid=65532 --clear-groups --bounding-set=-all \
+        python3 /usr/local/bin/gateway-config.py --check; then
+        echo 'SOCKS5: failed'
+        exit 1
+    fi
+    nft 'add element inet ai_guard country_allowed { tcp timeout 30s }'
+    if ! dig +time=8 +tries=1 +short @127.0.0.1 api.anthropic.com A | grep -Eq '^[0-9]+(\.[0-9]+){3}$'; then
+        echo 'DNS: failed'
+        exit 1
+    fi
+    echo 'DNS: ok'
+    exit 0
+fi
 python3 /usr/local/bin/country-guard.py &
 country_pid=$!
 setpriv --reuid=65534 --regid=65534 --clear-groups --bounding-set=-all \
