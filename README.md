@@ -233,11 +233,17 @@ mise use java@temurin-21
 
 Команда `orca` в контейнере вызывает Orca, установленную в Windows. Если установок несколько, перед запуском задайте `AI_BOX_ORCA` с Linux-путём к `orca.exe`. Новый проект сначала зарегистрируйте: `orca repo add --path /home/user/dev/проект`.
 
-Чтобы запускать `ai-box` из самой Orca (включая список моделей и фоновые запросы) через нужный профиль и его прокси:
+Чтобы запускать `ai-box` из самой Orca (в режиме терминала — через нужный профиль и его выходной прокси):
 
 1. Назначьте профиль по умолчанию для агента: `ai-box --default agy ИМЯ` (или клавишей `d` в меню `ai-box`).
 2. В настройках агента Orca укажите `Command: ai-box-agy` (или `ai-box-claude`), а в `Arguments` оставьте только флаги самого агента (например, `--dangerously-skip-permissions`).
 3. При неинтерактивных вызовах без TTY `ai-box` не печатает баннер `Ready:` в `stdout`, отключает PTY (`-T`) и при запуске из домашнего каталога хоста использует `/workspace` без его монтирования.
+
+**Ограничения интеграции с Orca (по коду Orca и ADR 0002):**
+
+- Для Antigravity CLI (`ai-box-agy`) настройка `Command` применяется только в режиме **терминала** Orca. Встроенный чат (Native Chat), обнаружение моделей и индикатор квот (Usage Gauge) в самой Orca игнорируют `Command` (`ignoreAgentCommandSetting: true`) и запускают хостовый `agy` напрямую, предварительно проверяя хостовый токен `~/.gemini/antigravity-cli/antigravity-oauth-token`.
+- Для Claude Code (`ai-box-claude`) Native Chat (`claude-sdk`) учитывает настроенный `Command`, а индикатор квот Orca читает каталоги хоста `~/.claude` напрямую.
+- Токены OAuth и **состояние агента** профилей намеренно не копируются на хост или в Windows ради UI Orca ([ADR 0002](docs/adr/0002-profile-isolation.md)).
 
 ### Старые сессии Claude Code
 
