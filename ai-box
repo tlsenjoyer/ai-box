@@ -575,21 +575,35 @@ def launch(name, rest, force_build=False, verbose=False):
         stream.write(('\r' if tty else 'ai-box: ') + message + ('\x1b[K' if tty else '\n'))
         stream.flush()
 
+    sensitive = {value for key, value in values.items()
+                 if re.search(r'PASS|TOKEN|SECRET|KEY|PROXY|SOCKS5_USER', key, re.I) and value}
+    if values.get('SOCKS5_PROXY'):
+        try:
+            sensitive.update(profiles._gateway_config()._parse(values['SOCKS5_PROXY'])[2:])
+        except ValueError:
+            pass  # The resolver reports invalid settings without echoing the URI.
+
     def redact(message):
-        for key, value in values.items():
-            if re.search(r'PASS|TOKEN|SECRET|KEY|PROXY', key, re.I) and len(value) >= 3:
+        if isinstance(message, bytes):
+            message = message.decode(errors='replace')
+        for value in sorted(filter(None, sensitive), key=len, reverse=True):
+            if len(value) < 3:
+                message = re.sub(r'(?<!\w)' + re.escape(value) + r'(?!\w)', '[redacted]', message)
+            else:
                 message = message.replace(value, '[redacted]')
         return message
 
     def compose_run(args, **kwargs):
         if args[:1] == ['run']:
             return subprocess.run([*compose, *args], env=env, **kwargs)
-        check = kwargs.pop('check', False)
-        result = subprocess.run([*compose, *args], env=env,
-                                 stdout=kwargs.pop('stdout', None if verbose else subprocess.PIPE),
-                                 stderr=subprocess.PIPE, **kwargs)
+        kwargs.pop('check', None)
+        display = verbose and 'stdout' not in kwargs
+        kwargs.setdefault('stdout', subprocess.PIPE)
+        result = subprocess.run([*compose, *args], env=env, stderr=subprocess.PIPE, **kwargs)
+        if display and result.stdout:
+            sys.stdout.write(redact(result.stdout))
         if verbose and result.stderr and result.returncode == 0:
-            sys.stderr.write(redact(result.stderr.decode(errors='replace')))
+            sys.stderr.write(redact(result.stderr))
         if result.returncode:
             raise subprocess.CalledProcessError(result.returncode, [*compose, *args],
                                                 output=result.stdout, stderr=result.stderr)
@@ -643,7 +657,7 @@ def launch(name, rest, force_build=False, verbose=False):
         if tty:
             sys.stderr.write('\r\x1b[K')
         country = values.get('EXPECTED_EXIT_COUNTRY')
-        print(f"Ready: profile {name}, agent {agent}" + (f", expected country {country}" if country else '') + ', gateway ready')
+        print(f"Ready: profile {name}, agent {agent}" + (f", expected country {country}" if country else '') + ', gateway ready', flush=True)
         old = signal.signal(signal.SIGINT, signal.SIG_IGN)  # the agent owns Ctrl+C
         try:
             return run(['run', '--rm', '--no-deps', *import_args, 'agent', AGENT_COMMAND[agent], *rest]).returncode
@@ -651,7 +665,7 @@ def launch(name, rest, force_build=False, verbose=False):
             signal.signal(signal.SIGINT, old)
     except subprocess.CalledProcessError as error:
         if error.stderr:
-            sys.stderr.write(redact(error.stderr.decode(errors='replace')))
+            sys.stderr.write(redact(error.stderr))
         if stage:
             print(f'ai-box: {stage} failed', file=sys.stderr)
         return error.returncode or 1
