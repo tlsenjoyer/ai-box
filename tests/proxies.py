@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Public subscription import/update behavior."""
+import base64
 import json
 import os
 from pathlib import Path
@@ -26,6 +27,57 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
 
 class SubscriptionCLI(unittest.TestCase):
+    def test_bad_share_link_rejects_entire_refresh(self):
+        self.assertEqual(self.run_box('--import-subscription', 'work', self.url).returncode, 0)
+        path = self.config / 'ai-box' / 'proxies.json'
+        before = path.read_bytes()
+        first = 'hysteria2://secret@a.test:443#one'
+        for bad in ['bad', 'ss://secret@host:80#two', 'vless://wrong@a.test:443#two', first,
+                    'hysteria2://secret@a.test:443?fm=x#two', 'hysteria2://secret@a.test:443#bad%xx',
+                    'hysteria2://secret@a.test:443?sni=a&sni=b#two', 'hysteria2://secret@a.test:443?sni=invalid%20host#two']:
+            with self.subTest(bad=bad):
+                Handler.body = base64.b64encode((first + '\n' + bad).encode())
+                result = self.run_box('--update-subscription', 'work')
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn('secret', result.stderr + result.stdout)
+                self.assertEqual(path.read_bytes(), before)
+
+    def test_yaml_preserves_transport_but_drops_provider_routing(self):
+        Handler.body = b'''proxies:
+  - name: A
+    type: vless
+    server: x.test
+    port: 443
+    uuid: 11111111-2222-4333-8444-555555555555
+    network: xhttp
+    xhttp-opts: {path: /path, mode: auto, reuse-settings: {max-connections: "2"}}
+    routing-mark: 1
+    interface-name: eth0
+    dialer-proxy: DIRECT
+'''
+        result = self.run_box('--import-subscription', 'work', self.url)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        path = self.config / 'ai-box' / 'proxies.json'
+        node = json.loads(path.read_text())['subscriptions']['work']['nodes']['A']
+        self.assertEqual(node['xhttp-opts']['reuse-settings']['max-connections'], '2')
+        self.assertFalse({'routing-mark', 'interface-name', 'dialer-proxy'} & node.keys())
+
+    def test_base64_import_maps_only_supported_share_links(self):
+        links = ('vless://11111111-2222-4333-8444-555555555555@a.test:443?type=tcp&encryption=none'
+                 '&security=tls&sni=site.test&flow=xtls-rprx-vision&fp=chrome#A%20node\n'
+                 'hysteria2://p%40ss@b.test:8443?sni=b.test&obfs=salamander&obfs-password=private#B')
+        Handler.body = base64.b64encode(links.encode())
+        result = self.run_box('--import-subscription', 'work', self.url)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        path = self.config / 'ai-box' / 'proxies.json'
+        nodes = json.loads(path.read_text())['subscriptions']['work']['nodes']
+        self.assertEqual(nodes['A node']['servername'], 'site.test')
+        self.assertEqual(nodes['A node']['flow'], 'xtls-rprx-vision')
+        self.assertTrue(nodes['A node']['tls'])
+        self.assertEqual(nodes['B']['password'], 'p@ss')
+        self.assertEqual(nodes['B']['obfs-password'], 'private')
+        self.assertNotIn('private', result.stdout + result.stderr)
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
