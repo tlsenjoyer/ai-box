@@ -4,8 +4,11 @@ The schema is the single source for the template shown to users and for the
 defaults the launcher exports, so the commented defaults cannot drift.
 """
 import importlib.util
+import json
 import os
 import re
+import sys
+import tempfile
 from pathlib import Path
 
 # Clearcut logging endpoint (play.googleapis.com/log) and the Sentry zone linked into the binary.
@@ -17,6 +20,7 @@ CLAUDE_BLOCKED_DOMAINS = 'datadoghq.com,browser-intake-us5-datadoghq.com,sentry.
 AGENTS = {'claude': 'Claude Code', 'agy': 'Antigravity CLI'}
 # Lowercase only: the name becomes part of a Compose project name, which must be lowercase.
 NAME_RE = re.compile(r'^[a-z0-9][a-z0-9-]*$')
+DEFAULT_MOUNTS = '~/dev,~/.ssh:/home/agent/.ssh,~/.orca,~/.codex/sessions:ro'
 
 
 class Setting:
@@ -32,20 +36,22 @@ def settings(name='NAME'):
     """All profile settings in template order."""
     return [
         Setting('AGENT', 'Agent of this profile: claude (Claude Code) or agy (Antigravity CLI).', required=True),
-        Setting('PROJECTS_DIR', 'Projects directory the agent may read and write. Required; ~/ is expanded.',
-                required=True, value='~/dev'),
         Setting('SOCKS5_PROXY', 'This profile\'s SOCKS5 proxy: socks5://user:pass@host:port. Quote values with $ or #. '
                 'Use an IPv4 address to avoid a DoH lookup of the name (see README).', value=''),
         Setting('SOCKS5_HOST', 'Legacy split form, used only when SOCKS5_PROXY is empty (IPv4 only).'),
         Setting('SOCKS5_PORT', 'Legacy split form: port.'),
         Setting('SOCKS5_USER', 'Legacy split form: user.'),
         Setting('SOCKS5_PASS', 'Legacy split form: password.'),
+        Setting('PROXY_SUBSCRIPTION', 'Selected intermediate proxy catalog source.'),
+        Setting('PROXY_NODE', 'Selected intermediate proxy node name.'),
         Setting('EXPECTED_EXIT_COUNTRY', 'ISO 3166-1 alpha-2 exit country; empty disables the check.', default=''),
         Setting('TZ', 'Time zone of this profile.', default='Europe/Amsterdam'),
         Setting('BOX_LOCALE', 'Locale of this profile.', default='en_US.UTF-8'),
         Setting('BOX_HOSTNAME', 'Hostname. By default desktop-XXXXXXX is generated once and kept.', default=''),
         Setting('ALLOW_SHARED_PROXY', '1 allows the same SOCKS5 as another profile of the same agent.', default='0'),
-        Setting('HOST_SSH_DIR', 'Host SSH directory mounted for the agent.', default='~/.ssh'),
+        Setting('MOUNTS', 'Comma-separated host directories mounted into the agent: HOST_PATH[:CONTAINER_PATH][:ro|rw]. '
+                'Missing host paths are skipped; ~ and / are refused. Empty disables extra mounts.',
+                default=DEFAULT_MOUNTS, empty_is_value=True),
         Setting('COMPOSE_PROJECT', 'Compose project name; set an old name to reuse its volumes.',
                 default=f'ai-box-{name}'),
         Setting('BLOCKED_DOMAINS', 'Comma-separated domains (with subdomains) the gateway resolver refuses, e.g. analytics. '
@@ -158,6 +164,50 @@ def check_host_ports(raw):
     _gateway_config().host_ports({'HOST_PORTS': raw})
 
 
+def is_home_or_ancestor(path):
+    """Return True if `path` is the host home directory or an ancestor of it."""
+    return Path.home().resolve().is_relative_to(Path(path).resolve())
+
+
+def parse_mounts(raw):
+    """Parse and validate MOUNTS into [(host_path, container_path, mode)]."""
+    if not (raw or '').strip():
+        return []
+    home_path = Path.home()
+    entries = []
+    for raw_item in raw.split(','):
+        item = raw_item.strip()
+        if not item:
+            raise ValueError('MOUNTS contains an empty entry')
+        parts = item.split(':')
+        if len(parts) == 1:
+            host, target, mode = parts[0], None, 'rw'
+        elif len(parts) == 2:
+            if parts[1] in ('ro', 'rw'):
+                host, target, mode = parts[0], None, parts[1]
+            elif parts[1].startswith('/'):
+                host, target, mode = parts[0], parts[1], 'rw'
+            else:
+                raise ValueError(f'MOUNTS invalid target or mode in {item!r}')
+        elif len(parts) == 3:
+            host, target, mode = parts
+            if not target.startswith('/') or mode not in ('ro', 'rw'):
+                raise ValueError(f'MOUNTS invalid target or mode in {item!r}')
+        else:
+            raise ValueError(f'MOUNTS entry has too many ":" fields: {item!r}')
+        if host == '~' or host.startswith('~/'):
+            host = str(home_path) + host[1:]
+        if not os.path.isabs(host):
+            raise ValueError(f'MOUNTS host path must be absolute or start with ~/: {item!r}')
+        if is_home_or_ancestor(host):
+            raise ValueError(f'MOUNTS refuses to mount the home directory or its parent: {item!r}')
+        container = target or host
+        if not os.path.isabs(container) or os.path.normpath(container) == '/':
+            raise ValueError(f'MOUNTS container path must be a non-root absolute path: {item!r}')
+        entries.append((host, container, mode))
+    return entries
+
+
 def shared_proxy_peer(name, profile, everyone):
     """Name of another profile of the same agent using the same SOCKS5, if any."""
     key = proxy_key(profile)
@@ -193,3 +243,84 @@ def unquoted_dollar_keys(text):
             if raw[:1] != "'" and '$' in re.split(r'(?:^|\s)#', raw, maxsplit=1)[0]:
                 keys.append(match.group(1))
     return keys
+
+
+def defaults_path(environ=os.environ):
+    """Path to the per-agent default profile mapping."""
+    return state_dir(environ) / 'defaults.json'
+
+
+def load_defaults(environ=os.environ):
+    """Return valid {agent: profile_name} entries from the state file."""
+    path = defaults_path(environ)
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {k: v for k, v in data.items() if k in AGENTS and isinstance(v, str)}
+
+
+def write_private_json(path, payload, *, parents=2, prefix='.tmp-'):
+    """Write JSON atomically with 0600 file permissions and 0700 parent directories."""
+    path = Path(path)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    parent = path.parent
+    for _ in range(parents):
+        parent.chmod(0o700)
+        parent = parent.parent
+    descriptor, temporary = tempfile.mkstemp(prefix=prefix, dir=path.parent)
+    try:
+        os.fchmod(descriptor, 0o600)
+        with os.fdopen(descriptor, 'w') as stream:
+            json.dump(payload, stream, ensure_ascii=False, separators=(',', ':'))
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+    return path
+
+
+def set_default(agent, name, environ=os.environ):
+    """Persist `name` as the default profile for `agent` after validating both."""
+    if agent not in AGENTS:
+        raise ValueError(f'unknown agent {agent!r}; use one of: {", ".join(AGENTS)}')
+    everyone = load_all(environ)
+    if name not in everyone:
+        raise ValueError(f'profile {name} not found')
+    profile_agent = everyone[name].get('AGENT')
+    if profile_agent != agent:
+        raise ValueError(f'profile {name} uses agent {profile_agent or "?"}, not {agent}')
+    defaults = load_defaults(environ)
+    defaults[agent] = name
+    write_private_json(defaults_path(environ), defaults, parents=2, prefix='.defaults-')
+
+
+def resolve_default(agent, environ=os.environ):
+    """Return the validated default profile name for `agent`, or raise ValueError."""
+    if agent not in AGENTS:
+        raise ValueError(f'unknown agent {agent!r}')
+    name = load_defaults(environ).get(agent)
+    if not name:
+        raise ValueError(f'no default profile configured for {agent}; set one with: ai-box --default {agent} PROFILE')
+    everyone = load_all(environ)
+    if name not in everyone:
+        raise ValueError(f'default profile {name} for {agent} no longer exists; set one with: ai-box --default {agent} PROFILE')
+    if everyone[name].get('AGENT') != agent:
+        raise ValueError(f'default profile {name} no longer uses agent {agent}; set one with: ai-box --default {agent} PROFILE')
+    return name
+
+
+def exec_default_agent(agent, launcher_path, argv):
+    """Execute `ai-box` with the default profile for `agent`, forwarding argv[1:]."""
+    try:
+        profile = resolve_default(agent)
+    except ValueError as error:
+        print(f'{Path(argv[0]).name}: {error}', file=sys.stderr)
+        return 1
+    os.execv(str(launcher_path), [str(launcher_path), profile, *argv[1:]])

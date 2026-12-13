@@ -12,6 +12,10 @@ services:
     security_opt: [no-new-privileges:true]
     # Containers joined with network_mode: service: take over this hostname.
     hostname: ${BOX_HOSTNAME:?Start using ai-box}
+    # Recreate on explicit selection changes, keeping same-name refreshes for the next restart.
+    labels:
+      ai-box.proxy-source: ${PROXY_SUBSCRIPTION:-}
+      ai-box.proxy-node: ${PROXY_NODE:-}
     environment:
       HOST_PORTS: ${HOST_PORTS:-}
       BLOCKED_DOMAINS: ${BLOCKED_DOMAINS:-}
@@ -22,11 +26,13 @@ services:
       SOCKS5_PORT: ${SOCKS5_PORT:-}
       SOCKS5_USER: ${SOCKS5_USER:-}
       SOCKS5_PASS: ${SOCKS5_PASS:-}
+      MIHOMO_PROXY_CONFIG: ${PROFILE_PROXY_CONFIG:+/run/profile-proxies.json}
       LANG: ${BOX_LOCALE:?Start using ai-box}
       LC_ALL: ${BOX_LOCALE:?Start using ai-box}
       TZ: ${TZ:?Start using ai-box}
     volumes:
       - ./resolv.conf:/etc/resolv.conf:ro
+      - ${PROFILE_PROXY_CONFIG:-/dev/null}:/run/profile-proxies.json:ro
       - /usr/share/zoneinfo/${TZ:?Start using ai-box}:/etc/localtime:ro
     tmpfs: [/run, /tmp]
     read_only: true
@@ -35,7 +41,7 @@ services:
       net.ipv6.conf.all.disable_ipv6: 1
       net.ipv6.conf.default.disable_ipv6: 1
     healthcheck:
-      test: [CMD-SHELL, 'kill -0 $$(cat /run/tunnel.pid) $$(cat /run/dns.pid) $$(cat /run/relay.pid) && dig +time=2 +tries=1 @127.0.0.1 api.anthropic.com A | grep -q "status: NOERROR"']
+      test: [CMD-SHELL, 'kill -0 $$(cat /run/mihomo.pid) $$(cat /run/dns.pid) $$(cat /run/relay.pid) && dig +time=2 +tries=1 @127.0.0.1 api.anthropic.com A | grep -q "status: NOERROR"']
       interval: 10s
       timeout: 5s
       retries: 3
@@ -70,26 +76,16 @@ services:
       GIT_COMMITTER_EMAIL: ${GIT_COMMITTER_EMAIL:-}
       DISABLE_AUTOUPDATER: '1'
     volumes:
-      - type: bind
-        source: ${WORKSPACE_DIR:?Start using ai-box}
-        target: ${WORKSPACE_DIR:?Start using ai-box}
-      - type: bind
-        source: ${PROJECTS_DIR:?Start using ai-box}
-        target: ${PROJECTS_DIR:?Start using ai-box}
-      - type: bind
-        source: ${HOST_SSH_DIR:?Start using ai-box}
-        target: /home/claude/.ssh
       - ${HOST_BRIDGE_DIR:?Start using ai-box}:/run/ai-box-host:ro
       - /var/run/docker.sock:/var/run/docker.sock
-      - claude-home:/home/claude
+      - agent-home:/home/agent
       - mise-data:/opt/mise
       - ./resolv.conf:/etc/resolv.conf:ro
       - /usr/share/zoneinfo/${TZ:?Start using ai-box}:/etc/localtime:ro
+      - ${HOST_BRIDGE_DIR:?Start using ai-box}/timezone:/etc/timezone:ro
     stdin_open: true
     tty: true
 volumes:
-  # Legacy key names stay so COMPOSE_PROJECT=claude-box in a profile reuses the old
-  # claude-box_claude-home and claude-box_mise-data volumes. Each profile is its own
-  # Compose project, so each gets its own home and mise cache.
-  claude-home:
+  # Each profile is its own Compose project, so each gets its own home and mise cache.
+  agent-home:
   mise-data:

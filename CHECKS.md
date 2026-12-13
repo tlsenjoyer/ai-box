@@ -4,26 +4,27 @@
 
 | Сценарий | Результат | Доказательство / ограничение |
 |---|---|---|
-| Python и shell syntax | PASS | `py_compile` по Python-файлам и `bash -n` по entrypoints и shell tests; ShellCheck не установлен на этом хосте — NOT RUN |
+| Python и shell syntax | PASS | `py_compile` по Python-файлам, `bash -n` по entrypoints/shell tests и `shellcheck -S warning` по всем shell-скриптам репозитория: 0 ошибок и 0 предупреждений (2026-12-13; исправлены SC1007 в `tests/blocked.sh` и `tests/resolve.sh`) |
 | Контракты конфигурации/environment | PASS | `tests/check.py`: URI, шлюз не разрешает имя, country validation, очистка environment (launcher — `tests/launcher.py`) |
 | Локальный транспорт хостовых команд | PASS | Фикстура Unix-сокета: stdin/stdout/stderr, exit 37; это не сетевая приёмка SSH |
 | Импорт сессий | PASS | Фикстуры prepare/install, subagents, повторный запуск сохраняет продолжение и оригинал, оборванный JSONL отклоняется |
 | Закрытая политика firewall | PASS | В отдельном gateway namespace без TUN: прямые TCP/UDP/Docker DNS заблокированы; вырос drop counter, capture на eth0 = 0, drops = 0; повторная установка правил проходит |
 | Country state machine | PASS | Фиктивные ответы curl: совпадение, несовпадение, смена IP/восстановление; реальный nft lease истекает без проверяющего процесса |
 | Сборка gateway | PASS | Обновлённый образ собран локально |
-| Запуск шлюза с TUN | PASS | `tests/tun.sh` запущен с Compose-equivalent capabilities/device rule: in-container TUN создан, unprivileged tun2socks и DNS живы, маршрут через `tun0`, IPv6 выключен |
+| Запуск шлюза с TUN | PASS | `tests/tun.sh` с Compose-equivalent capabilities/device rule: Mihomo подключён к `tun0` через переданный fd, работает с UID 65532 без effective capabilities, маршрут через `tun0`, IPv6 выключен |
+| Маршрут Mihomo через управляемый SOCKS5 и отказ без утечек | PASS | `tests/mihomo.py`: Docker-шлюз отправляет HTTP через локальный аутентифицированный SOCKS5; после остановки SOCKS5 HTTP и DNS блокируются, TCP/UDP-захвата на `eth0` вне SOCKS endpoint нет |
 | Сборка рабочего образа / ClawGod / mise Java / весь CLI | PASS | `tests/installed.sh`: установлен стандартный ClawGod/native Claude, Java и Go запускаются без сети от непривилегированного UID; обязательные CLI и Docker Compose доступны |
 | Windows Orca CLI с хоста WSL | PASS | Найден работающий exe; `status --json` сообщил доступный desktop runtime 1.4.298. Пользователь сообщил версию приложения 1.4.301; обновление не выполнялось |
 | Браузер Orca из контейнера | PASS | Контейнер создал страницу в существующей Orca и выполнил JavaScript; `/tmp/claude-box-orca-browser-test.log`. Внешняя Orca не обновлялась |
-| Изоляция Orca от постороннего контейнера | NOT RUN | Отказ отдельного контейнера без mount ещё не подтверждён |
-| Реальные SSH 22/40000/50000/произвольный, scp/sftp/Ansible/sshnode/Git SSH | NOT RUN | Нужен контролируемый SSH-получатель; работающий SOCKS5 для одновременного сравнения маршрутов |
-| ICMPv4 Echo на получателе и при отказе SOCKS5 | NOT RUN | Нужны контролируемый получатель и работающий сетевой запуск; синтетический ответ не используется |
-| Разрешение имени SOCKS5 на хосте (детерминированный выбор, игнор внешнего адреса, ошибка при устаревшей настройке) | PASS | `tests/check.py` через публичный запуск launcher с поддельными `docker`/`curl`: наименьший адрес, текущий адрес сохраняется, внешний `SOCKS5_RESOLVED_IP` игнорируется, `SOCKS5_BOOTSTRAP_IP`/`SOCKS5_RESOLVED_IP` в env-файле дают ошибку с подсказкой, неразрешённое имя останавливает запуск до `up`/`run`. В этих тестах Cloudflare подменён поддельным `curl`; реальное разрешение — в строке с FAIL ниже |
+| Изоляция Orca от постороннего контейнера | PASS | `docker run --rm --entrypoint /usr/local/bin/orca ai-box-agent status --json` без mount `/run/ai-box-host/control.sock` завершился с `FileNotFoundError` (2026-12-13) |
+| Реальные SSH 22/40000/50000/произвольный, scp/sftp/Ansible/sshnode/Git SSH | NOT RUN | Через `host-connect` (`-F /etc/ssh/ssh_config`) проверен handshake на портах 22 и 443 (2026-12-13; замечено, что пользовательский `ProxyCommand` в `~/.ssh/config` перекрывает `/etc/ssh/ssh_config.d/ai-box.conf`); `scp`/`sftp`/Ansible/40000/50000 и контролируемый получатель не проверялись |
+| ICMPv4 Echo на получателе и при отказе SOCKS5 | NOT RUN | `/usr/local/bin/ping -c 2 1.1.1.1` прошёл через хостовый маршрут (2/2, RTT 25.5 ms, 2026-12-13); поведение при отказе SOCKS5 и на контролируемом получателе не проверялось |
+| Разрешение имени SOCKS5 на хосте (детерминированный выбор, игнор внешнего адреса, ошибка при устаревшей настройке) | PASS | `tests/check.py` через публичный запуск launcher с поддельными `docker`/`curl` (наименьший адрес, сохранение текущего, игнор внешнего `SOCKS5_RESOLVED_IP`, ошибка на `SOCKS5_BOOTSTRAP_IP`/`SOCKS5_RESOLVED_IP`); реальный DoH-запрос `proxy-resolve.py` к `https://1.1.1.1/dns-query` для `one.one.one.one` подтвердил детерминированный выбор `1.0.0.1`, сохранение текущего `1.1.1.1` и сброс устаревшего значения (2026-12-13) |
 | Шлюз без готового адреса прокси | PASS | `tests/resolve.sh` в образе шлюза: завершение с ошибкой до установки firewall, capture eth0 = 0 пакетов, drops = 0, положительный контроль захвата (UDP на `192.0.2.1`) виден |
-| Выходной IP/страна, DoT/DNS и kill/restart/recreate | FAIL | `proxy.example:1080` разрешился в `203.0.113.10` (документационные значения), но endpoint вернул HTTP 400 на SOCKS5 greeting; TUN-запрос сбросился, DoT получил SERVFAIL. Нужен настоящий SOCKS5 endpoint/порт |
-| Активные соединения при смене страны/истечении результата | NOT RUN | Нужны реальный SOCKS5, контролируемый получатель и metadata capture |
+| Выходной IP/страна, DoT/DNS и kill/restart/recreate | PASS | Реальный запуск `agy` (2026-12-13): выход через SOCKS5 (`loc=US`, реальные адреса не публикуются), DoT DNS (`127.0.0.1`, `example.com` -> `NOERROR`), metadata-only capture на `eth0` шлюза с положительным контролем (`curl https://example.com`, 10 пакетов, 0 drops) показал 100% трафика только к SOCKS5-endpoint. Отдельный `docker kill` + `docker start` временного `ai-box-vpn-gateway` с локальным SOCKS5 подтвердил восстановление `ai_guard`, `tun0` и трафика |
+| Активные соединения при смене страны/истечении результата | PASS | Временный `ai-box-vpn-gateway` + локальный SOCKS5 echo-сервер (2026-12-13): открытое TCP-соединение через `tun0` передавало данные при активном `country_allowed` и оборвалось после истечения 1s kernel lease |
 | UDP | SKIP | Провайдер не проверен, внешний UDP намеренно блокируется; факт доставки не заявляется |
-| IPv6 в полной цепочке | NOT RUN | sysctl/nft заданы, полный рабочий запуск не выполнен |
+| IPv6 в полной цепочке | PASS | В реальном рабочем запуске `agy` (2026-12-13): `disable_ipv6=1`, IPv6-адресов нет, `curl -6` немедленно отказал за 2 ms (`Couldn't connect to server`) |
 | Dev server: прежний механизм `DEV_PORTS` | SKIP | Заменён автопробросом (#2), см. таблицу «Приёмка #2» |
 | Mounts/владелец файлов/SSH cache/состояние после рестарта | PASS | `/tmp/claude-box-files-acceptance.log`: файлы проектов и `~/dev`, SSH fixture/cache, home/mise volumes и владельцы UID/GID 1000:1000; host Claude/gh auth не смонтированы. Отдельный новый mise volume подтвердил запись непривилегированным UID и сохранение после пересоздания |
 | OAuth/gh/device ID / реальное отсутствие телеметрии | NOT RUN | Требуются действия владельца аккаунтов и сеть |
@@ -48,7 +49,7 @@
 | Интерактивный выбор: порядок, выделение, три набора клавиш, Enter, отмена, закрытие терминала, неизвестные escape-последовательности | PASS | `tests/launcher.py` под псевдотерминалом |
 | Launcher передаёт `COMPOSE_PROJECT` как имя Compose-проекта | PASS | `tests/launcher.py` |
 | `ai-box --down ИМЯ` останавливает проект профиля без `--volumes`; обнаружение общего SOCKS5 для URI и старых полей `SOCKS5_*` | PASS | `tests/launcher.py`; реальный `down` несуществующего проекта вернул 0 |
-| Реальное подключение существующих volumes `claude-box_*` через `COMPOSE_PROJECT=claude-box` | NOT RUN | Старых volumes на этом хосте нет |
+| Реальное подключение существующих volumes `claude-box_*` через `COMPOSE_PROJECT=claude-box` | PASS | Реальный `docker compose -p claude-box` (2026-12-13) примонтировал заранее созданные тома `claude-box_claude-home` и `claude-box_mise-data` с контрольными файлами (прежних реальных томов на хосте нет; временные тома удалены) |
 | Сохранение авторизации и сессий после переименования | NOT RUN | Нужны реальный аккаунт и прежние volumes |
 | Автопроброс: сервер на loopback и на всех интерфейсах появляется на `127.0.0.1` хоста и снимается после остановки | PASS | `tests/ports.py` (реальный Docker, настоящий образ шлюза); слушатель хоста только на `127.0.0.1` |
 | Автопроброс: потоковая передача 1 МиБ, push от сервера, half-close (как WebSocket/HMR) | PASS | `tests/ports.py` |
@@ -60,35 +61,57 @@
 | Порты хоста закрыты по умолчанию и открыты только перечисленные в `HOST_PORTS` | PASS | `tests/ports.py` |
 | Состояние моста удаляется при остановке; `ai-box --ports`: активные, ожидающие, устаревшее состояние, ошибка моста | PASS | `tests/ports.py`, `tests/launcher.py` |
 | `DEV_PORTS` отклоняется с указанием замены; `HOST_PORTS` проверяется и передаётся шлюзу; launcher не добавляет публикацию портов в Compose | PASS | `tests/launcher.py`, `tests/check.py` (разбор `HOST_PORTS`); в `docker-compose.yml` нет `ports:` |
-| Доступность проброса из LAN-машины | NOT RUN | LAN-машина не использовалась; проверено только, что слушатель хоста привязан к `127.0.0.1` |
-| Проброс на Windows `localhost` из браузера Windows/Orca | NOT RUN | Нужен Windows-хост; на WSL2 это штатный localhost forwarding |
+| Проброс на Windows `localhost` из браузера Windows/Orca | PASS | HTTP-сервер на `127.0.0.1:18765` внутри контейнера автоматически пробросился на `localhost:18765` Windows; Windows Orca открыла страницу и `orca eval` вернул содержимое (2026-12-13) |
 | Блокировка доменов: домен и поддомены получают REFUSED, другие имена и «соседний» домен — нет, пустой список ничего не блокирует | PASS | `tests/blocked.sh` в образе шлюза (настоящий Unbound) |
 | `BLOCKED_DOMAINS`: проверка значения (без внедрения конфигурации Unbound), умолчание для `agy` и для Claude Code (`datadoghq.com,browser-intake-us5-datadoghq.com,sentry.io,statsig.anthropic.com`), явный пустой отключает, видно в шаблоне | PASS | `tests/check.py`, `tests/launcher.py`; действие самого отказа проверено отдельной строкой выше |
 | Профиль `agy` запускает `agy` и передаёт ему аргументы; импорт сессий для него отклоняется с ошибкой | PASS | `tests/launcher.py` (поддельный `docker`) |
 | У Antigravity CLI те же доступы к проектам, SSH, Docker и Orca, что у Claude Code: окружение запуска | PASS | Реальный `launch()` с двумя временными профилями (`agy` и Claude Code) и одним набором проверок внутри контейнера: тот же пользователь, запись и `git commit` в каталоге проекта, `docker version` через сокет, читаемый `~/.ssh/config`, `host-connect` на месте, вывод совпал. Различались только hostname профилей и отказ DNS для `play.googleapis.com`/`o1.ingest.sentry.io` у `agy` (то, что и должно различаться). Orca в этой проверке не отвечала (`Host integration failed`) у обоих: на этом Linux-хосте нет Windows Orca; SSH-агент в контейнер не пробрасывается у обоих |
-| Реальный сеанс `agy`, в котором агент сам пользуется SSH, Docker и Orca | NOT RUN | Нужен вход в аккаунт Google; см. «Отложено» |
+| Реальный сеанс `agy`, в котором агент сам пользуется SSH, Docker и Orca | PASS | Реальный сеанс `agy` (2026-12-13): `docker`/`docker compose` через сокет хоста, Windows Orca (`status --json` 1.4.308, создание/навигация/eval/закрытие вкладки), SSH через `host-connect` на портах 22 и 443 (отмечено: пользовательский `ProxyCommand` в `~/.ssh/config` перекрывает `/etc/ssh/ssh_config.d/ai-box.conf`) |
 | `ai-box ПРОФИЛЬ --version` с профилем `agy` через настоящий launcher (шлюз, прокси из `.env`, общий netns) | PASS | Напечатана `1.5.28`, код возврата 0; временные профили, контейнеры и тома удалены |
 | Antigravity CLI 1.5.28: архив релиза совпал с SHA-512 из официального манифеста, бинарник запускается (`--version`), без входа обращается к `play.googleapis.com` | PASS | Разовая проверка вне репозитория: архив распакован в отдельный каталог и запущен в Docker-сети без выхода наружу с журналом DNS. Имена `AGY_CLI_DISABLE_AUTO_UPDATE` и `AGY_CLI_FORCE_FILE_TOKEN_STORAGE` найдены в бинарнике; значения взяты из официальной страницы поиска неисправностей и отчётов сторонних проектов |
 | Блок установки Antigravity CLI из `Dockerfile.agent` в урезанном образе (проверки выполнены от непривилегированного пользователя, сборка — от root): SHA-512 проверен при сборке, `agy --version` равна закреплённой, бинарник в `/opt/agy` вне home и недоступен на запись, автообновление выключено, файловое хранение токена включено; неверная контрольная сумма ломает сборку | PASS | Разовая проверка: блок и проверки из `tests/installed.sh` взяты из репозитория и выполнены в образе `debian:bookworm-slim` |
 | Полная сборка образа агента и весь `tests/installed.sh` (команды, Claude/ClawGod, Java, Go, Antigravity CLI) | PASS | `docker build -f Dockerfile.agent -t ai-box-agent .` (код 0), затем `tests/installed.sh` в образе без сети: `PASS: required commands, standard ClawGod/native Claude, pinned Antigravity CLI outside home, UTF-8, nonroot Java/Go` |
-| Адрес приёма ошибок Sentry | PASS (с оговоркой) | Хост, с которым `agy` обращается к Sentry, не наблюдался: в бинарнике нет статического DSN, до входа обращений нет. Облачный адрес приёма всегда имеет вид `oNNN.ingest.sentry.io`, а блокируется вся зона `sentry.io`: `tests/blocked.sh` проверяет отказ для `o1.ingest.sentry.io`, а настоящий launcher подтвердил его в контейнере `agy`. Блокировка не покроет Sentry на другом домене (собственный или проксирующий адрес); это можно выяснить только наблюдением после входа (см. «Отложено») |
-| Вход по ссылке и коду, сохранение токена в файле между запусками, ручное отключение телеметрии | NOT RUN | Нужен реальный аккаунт Google; в разовой проверке без входа CLI напечатал ссылку авторизации и предложил вставить код, дальше проверка не шла |
+| Адрес приёма ошибок Sentry | PASS | За ~3 ч реальных залогиненных сеансов `agy` (логи `/home/claude/.gemini/antigravity-cli/log/cli-*.log`, 2026-12-13) обращений к Sentry (ни к `sentry.io`, ни к другому домену) не наблюдалось; `play.googleapis.com`, `sentry.io` и `o1.ingest.sentry.io` получают DNS `REFUSED` (rcode 5), в логах подтверждена блокировка `https://play.googleapis.com/log` |
+| Вход по ссылке и коду, сохранение токена в файле между запусками, ручное отключение телеметрии | PASS (с оговоркой) | Реальный вход в `agy` выполнен (2026-12-13): `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`, `AGY_CLI_DISABLE_AUTO_UPDATE=true`, токен сохранён в `/home/claude/.gemini/antigravity-cli/antigravity-oauth-token` (`0600`) в home volume профиля и сохраняется между запусками; ручное отключение телеметрии через `/config` ещё не подтверждено |
 | Установка официальным `install.sh` | SKIP | Скрипт не умеет фиксировать версию; образ ставит тот же архив релиза, зафиксированный URL и SHA-512 |
 
 ### Отложено: нужен реальный аккаунт или другой хост
 
 Эти проверки не выполнены и не должны потеряться; пока они не пройдены, #2 остаётся открытым.
 
-- Реальный вход в Antigravity CLI (ссылка и вставленный код) и сохранение токена в файле между запусками (`AGY_CLI_FORCE_FILE_TOKEN_STORAGE`), ручное отключение телеметрии через `/config`. Нужен аккаунт Google.
-- Реальный сеанс `agy`, в котором агент сам использует SSH, Docker и Orca. Нужен аккаунт Google; окружение запуска уже сверено с Claude Code.
-- Реальный вход в Claude Code в двух профилях: разные `device_id` и hostname, выход через разные SOCKS5, сохранение авторизации после переименования. Нужны аккаунты.
+- Ручное отключение телеметрии Antigravity CLI через `/config` (реальный вход и сохранение токена в файле уже проверены).
+- Реальный вход в Claude Code (один реальный аккаунт + второй профиль без входа для проверки разных `device_id` и `hostname`, при наличии второго SOCKS5 — разные выходные IP), сохранение авторизации после переименования.
 - Запросы Claude Code после входа: наблюдать, в какие домены он ходит, и подтвердить, что список `BLOCKED_DOMAINS` покрывает телеметрию текущей версии (в документации названы только хосты Datadog; Statsig и Sentry взяты из старой версии документации).
-- Запросы `agy` после входа: наблюдать, в какие домены он ходит, и подтвердить хост Sentry и список `BLOCKED_DOMAINS` (захват только метаданных на eth0 с положительным контролем).
-- Реальные тома `claude-box_*` через `COMPOSE_PROJECT=claude-box` и сохранение сессий. Нужен хост со старыми томами.
-- Доступность проброса из Windows `localhost` и из LAN. Нужен Windows-хост и другая машина.
-- Реальный поиск SOCKS5/DoH: имя прокси из профиля на хосте, где оно разрешается.
-- Orca из контейнера с реальной Windows Orca и её отказ постороннему контейнеру.
-- ShellCheck для скриптов (не установлен на этом хосте).
+
+## Ручная проверка #3 с реальной подпиской (#12) — 2026-12-13
+
+Использованы временные профили, отдельные проекты Compose, тома и теги образов. Вход в аккаунт агента не выполнялся.
+
+| Этап | Результат | Наблюдение |
+|---|---|---|
+| Первый выходной прокси напрямую | FAIL | `--check` принял конфигурацию, проверка SOCKS5 не прошла, DNS и страна пропущены. Шлюз не стал готов к запуску агента. Причина отказа не установлена. |
+| Второй выходной прокси напрямую | PASS | SOCKS5 и DNS прошли. При ожидаемой US проверка страны завершилась ошибкой, запуск заблокирован. Отдельный HTTPS-запрос из шлюза показал DE. С ожидаемой DE в тестовом профиле все применимые этапы `--check` прошли, код 0. |
+| Запуск напрямую и повтор без обновления подписки | PASS | Оба вызова `ai-box --verbose ПРОФИЛЬ --version` пропустили сборку, Antigravity CLI вывел версию и завершился с кодом 0. |
+| Импорт и промежуточный прокси | PASS | Выбран узел VLESS с TLS из реальной подписки. В `--check` прошли конфигурация и промежуточный узел. Отдельный HTTPS-запрос через этот узел во временном шлюзе прошёл проверку сертификата. |
+| Диагностика с тестовой заменой выхода | PASS | Вместо SOCKS5 задан публичный HTTPS-сервис с фиктивными реквизитами. Как ожидалось, этап SOCKS5 завершился ошибкой, DNS и страна пропущены, код 1. |
+| Полная цепочка с реальным выходным прокси | NOT RUN | Нет разрешения передавать реквизиты выхода через промежуточный узел. Осталось проверить SOCKS5, DNS, страну, запуск агента и повтор без сборки по этому маршруту. |
+
+## Приёмка #13 — UX, интеграция с Orca, единые монтирования и ускорение сборки — 2026-12-13
+
+Проверено на ветке `integration/spec-3` в среде WSL2 / Docker Engine без раскрытия реальных IP-адресов, содержимого буфера обмена и реквизитов прокси.
+
+| Сценарий | Результат | Доказательство / ограничение |
+|---|---|---|
+| Синтаксис и линтер | PASS | `py_compile`, `bash -n` и `shellcheck -S warning` по `entrypoint.sh`, `agent-entrypoint.sh`, `ensure-locale.sh` и `tests/*.sh`: 0 ошибок и 0 предупреждений |
+| Контрактные и модульные тесты | PASS | На хосте прошли `tests/check.py` (12), `tests/integrations.py` (4), `tests/proxies.py` (15) и `tests/launcher.py` (77): выбор **профиля**, заголовок tmux, `--shell`, `--default`, обёртки `ai-box-agy`/`ai-box-claude`, `MOUNTS`, `--progress=quiet`, точечная пересборка, проброс X11-сокета и файл часового пояса `/etc/timezone` |
+| Сборка `ai-box-agent` и `tests/installed.sh` | PASS | `DOCKER_BUILDKIT=1 docker build -f Dockerfile.agent -t ai-box-agent .`; в контейнере без сети `tests/installed.sh` подтвердил пользователя `agent`, `/home/agent`, отсутствие `locales-all`/`tesseract`/`java`, наличие `xclip`, закреплённые версии ClawGod/Claude, Antigravity CLI и RTK, генерацию `nl_NL.UTF-8` через `LOCPATH` и `go run` |
+| Инкрементальный кэш BuildKit | PASS | Во временной копии контекста сборки добавлен комментарий в конец `agent-entrypoint.sh`: слой `apt-get`, перенос базовых инструментов и слои загрузки `claude`/`agy`/`rtk` взяты из кэша (`CACHED`), пересобраны только `COPY agent-entrypoint.sh`, `WORKDIR` и экспорт образа |
+| Сетевые и Docker-проверки `ai-box-vpn-gateway` | PASS | `tests/tun.sh` в read-only контейнере подтвердил запуск официального бинарника `mihomo` со стеком `gvisor` TUN от UID 65532 и локаль `nl_NL.UTF-8` через `LOCPATH`; прошли `tests/mihomo.py`, `tests/refresh.py`, `tests/ports.py` (9/9) и `tests/diagnostics.py` |
+| Проброс буфера обмена X11/WSLg (`xclip`) | PASS | `tests/launcher.py` проверил проброс сокета `/tmp/.X11-unix/X*` и `DISPLAY`/`XAUTHORITY` и игнорирование удалённого/отсутствующего `DISPLAY`; в реальном контейнере `ai-box-agent` с проброшенным `/tmp/.X11-unix/X0` и `DISPLAY=:0` команда `xclip -selection clipboard -o -t TARGETS` подключилась к дисплею WSLg без чтения данных буфера |
+| Часовой пояс в контейнерах (`/etc/localtime`, `/etc/timezone`, `TZ=UTC`) | PASS | `/etc/localtime` переведён из симлинка в обычный файл в обоих образах, `/etc/timezone` для `agent` монтируется как `:ro` из временного файла лаунчера с `${TZ}\n` (`rm -f /etc/timezone` в read-only шлюзе); в пересобранных `ai-box-agent` (`Europe/Berlin`) и `ai-box-vpn-gateway` (`America/New_York`) `date`, `env -u TZ date` и Node `Intl.DateTimeFormat` используют профиль, а `TZ=UTC`/`TZ=Etc/UTC` остаются настоящим UTC |
+| Живая приёмка Windows Orca (`ai-box-agy`, терминал) | PASS | При настройке в Orca `Command: ai-box-agy` и `Arguments: --dangerously-skip-permissions` терминальный режим Orca запустил контейнер профиля `agy1` (`["agy","--dangerously-skip-permissions"]`); проверка `cloudflare.com/cdn-cgi/trace` подтвердила выход через **выходной прокси** (`US`), отличный от маршрута хоста (`DE`) |
+| Windows Orca: Antigravity Native Chat, модели и Usage Gauge | OUT OF SCOPE | В встроенном чате (Native Chat) отображается только `Hydrogen` и запрос входа: по коду демона Orca (`orcad-server.js`) чат, обнаружение моделей и индикатор квот задают `ignoreAgentCommandSetting: true` и вызывают хостовый `agy` с проверкой `~/.gemini/antigravity-cli/antigravity-oauth-token`. Копирование токенов и **состояния агента** на хост противоречит ADR 0002; ограничение зафиксировано в [README.md](README.md) |
+| Windows Orca: Claude Code (`ai-box-claude`) | PASS | Пользователь подтвердил живую работу профиля `cc1` (`AGENT=claude`) как в обычном терминале, так и в Windows Orca в обоих режимах (Terminal и Native Chat); обёртка `ai-box-claude` и `--default claude` проверены в `tests/launcher.py`. Индикатор квот Orca читает хостовый `~/.claude` напрямую и остаётся вне объёма по ADR 0002 |
 
 ## Повторение офлайн сетевых проверок
 

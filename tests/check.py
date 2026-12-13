@@ -8,6 +8,7 @@ import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
+import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location('gateway_config', ROOT / 'gateway-config.py')
@@ -51,6 +52,41 @@ class Checks(unittest.TestCase):
             with self.subTest(uri=uri), self.assertRaises(ValueError):
                 module.config({'SOCKS5_PROXY': uri})
 
+    def test_mihomo_config_keeps_authenticated_proxy_and_managed_tun(self):
+        config = module.mihomo_config('203.0.113.1', 1080, 'u:s', 'p$')
+        self.assertIn('type: socks5', config)
+        self.assertIn('server: 203.0.113.1', config)
+        self.assertIn('username: "u:s"', config)
+        self.assertIn('password: "p$"', config)
+        self.assertIn('file-descriptor: 3', config)
+        self.assertIn('auto-route: false', config)
+        self.assertIn('stack: gvisor', config)
+        self.assertIn('udp: true', config)
+        self.assertIn('MATCH,profile-egress', config)
+        self.assertNotIn('allow-lan: true', config)
+
+    def test_mihomo_selected_intermediate_is_the_only_dialer_for_profile_exit(self):
+        node = {'name': 'profile-egress', 'type': 'socks5', 'server': 'hop.example', 'port': 1080,
+                'username': 'hop-user', 'password': 'hop-secret'}
+        config = yaml.safe_load(module.mihomo_config('203.0.113.1', 1080, 'exit-user', 'exit-secret', node))
+        self.assertEqual([proxy['name'] for proxy in config['proxies']],
+                         ['selected-intermediate', 'profile-egress'])
+        self.assertEqual(config['proxies'][1]['dialer-proxy'], 'selected-intermediate')
+        self.assertEqual(config['rules'], ['MATCH,profile-egress'])
+        self.assertEqual(config['proxies'][0]['password'], 'hop-secret')
+        self.assertEqual(config['proxies'][1]['password'], 'exit-secret')
+
+    def test_optional_proxy_config_file_has_no_fallback_for_invalid_selection(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'proxies.json'
+            path.write_text('{"proxies":[]}')
+            self.assertIsNone(module.intermediate_proxy({'MIHOMO_PROXY_CONFIG': str(path)}))
+            path.write_text('{"proxies":[{"name":"hop","type":"socks5","server":"203.0.113.2","port":1080}]}')
+            self.assertEqual(module.intermediate_proxy({'MIHOMO_PROXY_CONFIG': str(path)})['name'], 'hop')
+            path.write_text('{"proxies":[{},{}]}')
+            with self.assertRaisesRegex(ValueError, 'invalid selected intermediate proxy'):
+                module.intermediate_proxy({'MIHOMO_PROXY_CONFIG': str(path)})
+
     def test_host_ports_setting(self):
         self.assertEqual(module.host_ports({}), [])
         self.assertEqual(module.host_ports({'HOST_PORTS': ''}), [])
@@ -87,13 +123,24 @@ class Checks(unittest.TestCase):
     @unittest.skipUnless(shutil.which('docker'), 'needs docker compose')
     def test_profiles_share_images(self):
         env = {**os.environ, 'BOX_HOSTNAME': 'desktop-test', 'TZ': 'UTC', 'BOX_LOCALE': 'en_US.UTF-8',
-               'WORKSPACE_DIR': '/tmp', 'PROJECTS_DIR': '/tmp', 'HOST_SSH_DIR': '/tmp', 'HOST_BRIDGE_DIR': '/tmp',
-               'HOST_PORTS': ''}
+               'WORKSPACE_DIR': '/tmp', 'HOST_BRIDGE_DIR': '/tmp', 'HOST_PORTS': ''}
         images = set()
         for project in ('ai-box-one', 'ai-box-two'):
             out = subprocess.run(['docker', 'compose', '-f', str(ROOT / 'docker-compose.yml'), '-p', project,
                                   'config', '--format', 'json'], env=env, capture_output=True, check=True).stdout
-            images.add(tuple(sorted((name, svc['image']) for name, svc in json.loads(out)['services'].items())))
+            config_data = json.loads(out)
+            images.add(tuple(sorted((name, svc['image']) for name, svc in config_data['services'].items())))
+            self.assertIn('agent-home', config_data['volumes'])
+            self.assertNotIn('claude-home', config_data['volumes'])
+            agent_volumes = config_data['services']['agent']['volumes']
+            self.assertTrue(any(v.get('source') == 'agent-home' and v.get('target') == '/home/agent'
+                                for v in agent_volumes), agent_volumes)
+            self.assertTrue(any(v.get('target') == '/etc/localtime' and v.get('read_only') is True
+                                for v in agent_volumes), agent_volumes)
+            self.assertTrue(any(str(v.get('source', '')).endswith('/timezone') and v.get('target') == '/etc/timezone'
+                                and v.get('read_only') is True for v in agent_volumes), agent_volumes)
+            self.assertFalse(any('/home/claude' in str(v) or 'claude-home' in str(v)
+                                 for v in agent_volumes), agent_volumes)
         self.assertEqual(len(images), 1)
 
     def test_environment_scrub(self):
@@ -102,6 +149,24 @@ class Checks(unittest.TestCase):
         result = subprocess.check_output([str(ROOT / 'agent-entrypoint.sh'), 'env'], env=env, text=True)
         self.assertFalse(any(line.split('=')[0].lower().endswith('_proxy') or
                              line.lower().startswith('anthropic_base_url=') for line in result.splitlines()))
+
+    def test_custom_locale_on_demand_via_locpath(self):
+        with tempfile.TemporaryDirectory() as raw:
+            env = {**os.environ, 'HOME': raw, 'LANG': 'nl_NL.UTF-8', 'LC_ALL': 'nl_NL.UTF-8'}
+            output = subprocess.check_output(
+                [str(ROOT / 'agent-entrypoint.sh'), 'bash', '-c',
+                 'python3 -c "import locale; locale.setlocale(locale.LC_ALL, \\"\\"); '
+                 'print(locale.getlocale())" && locale charmap'],
+                env=env, text=True,
+            )
+            lines = output.strip().splitlines()
+            self.assertEqual(lines[-1], 'UTF-8')
+            self.assertIn('nl_NL', lines[0])
+            for bad_loc in ('bad/locale', '..'):
+                bad = subprocess.run([str(ROOT / 'agent-entrypoint.sh'), 'true'],
+                                     env={**os.environ, 'HOME': raw, 'LANG': bad_loc, 'LC_ALL': bad_loc},
+                                     capture_output=True, text=True)
+                self.assertNotEqual(bad.returncode, 0, bad_loc)
 
 
 if __name__ == '__main__':
