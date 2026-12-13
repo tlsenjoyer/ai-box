@@ -2,6 +2,8 @@
 """ai-box: start one profile (one account of one agent) in its isolated environment."""
 import json
 import hashlib
+import importlib.util
+import ipaddress
 import os
 from pathlib import Path
 import re
@@ -22,7 +24,7 @@ import profiles  # noqa: E402
 HOSTNAME_RE = re.compile(r'[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?')
 AGENT_COMMAND = {'claude': 'claude', 'agy': 'agy'}
 USAGE = '''usage:
-  ai-box                       choose a profile from a list
+  ai-box                       choose a profile (p manages intermediate proxies)
   ai-box PROFILE [ARGS...]     start the profile; ARGS go to its agent
   ai-box --verbose PROFILE     show launch details
   ai-box --build PROFILE       rebuild images before starting the profile
@@ -30,6 +32,10 @@ USAGE = '''usage:
   ai-box --new PROFILE AGENT   create a profile from the template (AGENT: claude or agy)
   ai-box --import-subscription NAME URL   import or replace a Mihomo subscription
   ai-box --update-subscription NAME       refresh a saved subscription
+  ai-box --add-proxy MIHOMO_YAML         add manual node(s) from a YAML file
+  ai-box --list-proxies                  list catalog nodes and assigned profiles
+  ai-box --set-proxy PROFILE SOURCE NODE assign an intermediate proxy
+  ai-box --clear-proxy PROFILE           remove the intermediate proxy assignment
   ai-box --down PROFILE        stop the profile's gateway and network; volumes are kept
   ai-box --ports               show active and waiting port forwards of all running profiles'''
 
@@ -121,11 +127,10 @@ def read_key(fd):
     return {b'A': 'up', b'B': 'down'}.get(sequence, b'')  # modified arrows (ESC[1;5A) are ignored
 
 
-def select_profile(entries):
+def select_item(title, lines, *, profiles_menu=False):
     import shutil
     import termios
     import tty
-    lines = format_rows(entries)
     fd = sys.stdin.fileno()
     saved = termios.tcgetattr(fd)
     index = top = 0
@@ -145,7 +150,7 @@ def select_profile(entries):
 
     try:
         tty.setraw(fd)
-        out.write('Select a profile (arrows, Ctrl+P/Ctrl+N, j/k; Enter starts, Esc/q cancels)\r\n')
+        out.write(title + '\r\n')
         draw(True)
         while True:
             key = read_key(fd)
@@ -154,9 +159,11 @@ def select_profile(entries):
             elif key in ('down', b'\x0e', b'j'):
                 index = (index + 1) % len(lines)
             elif key in (b'\r', b'\n'):
-                return entries[index][0]
+                return index, key
+            elif profiles_menu and key == b'p':
+                return index, key
             elif key in (b'\x1b', b'q', b'\x03', EOF_KEY):
-                return None
+                raise SystemExit(1)
             draw(False)
     finally:
         termios.tcsetattr(fd, termios.TCSADRAIN, saved)
@@ -172,9 +179,11 @@ def choose():
         print('\n'.join(format_rows(entries)))
         print('ai-box: not a terminal; start a profile by name: ai-box PROFILE', file=sys.stderr)
         raise SystemExit(1)
-    name = select_profile(entries)
-    if name is None:
-        raise SystemExit(1)
+    index, key = select_item('Select a profile (↑/↓, Ctrl+P/N, j/k; Enter starts, p proxies, Esc/q cancels)',
+                             format_rows(entries), profiles_menu=True)
+    name = entries[index][0]
+    if key == b'p':
+        return proxy_menu(name)
     return launch(name, [])
 
 
@@ -214,6 +223,45 @@ def start_host_bridge(bridge_dir):
 
 def ports_state_file(name):
     return profiles.state_dir() / 'profiles' / name / 'ports.json'
+
+
+def write_proxy_config(name, node):
+    """Persist the selected sanitized node for a gateway's read-only bind mount."""
+    directory = profiles.state_dir() / 'profiles' / name
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    for path in (directory.parent.parent, directory.parent, directory):
+        path.chmod(0o700)
+    descriptor, temporary = tempfile.mkstemp(prefix='.proxy-config-', dir=directory)
+    try:
+        os.fchmod(descriptor, 0o600)
+        with os.fdopen(descriptor, 'w') as stream:
+            json.dump({'proxies': [node] if node else []}, stream, ensure_ascii=False, separators=(',', ':'))
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, directory / 'proxies.json')
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+    return directory / 'proxies.json'
+
+
+def pin_intermediate_proxy(node):
+    """Resolve an intermediate host on the host and keep its original TLS name, if needed."""
+    node = dict(node)
+    hostname = node['server']
+    try:
+        address = ipaddress.IPv4Address(hostname)
+    except ipaddress.AddressValueError:
+        gateway = profiles._gateway_config()
+        hostname = gateway._checked_hostname(hostname)
+        spec = importlib.util.spec_from_file_location('proxy_resolve', INFRA / 'proxy-resolve.py')
+        resolver = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(resolver)
+        address = min(resolver.lookup(hostname))
+        if node.get('tls') and not (node.get('servername') or node.get('sni')):
+            node['servername'] = hostname
+    node['server'] = str(address)
+    return node
 
 
 def start_port_forwarder(name, gateway_id):
@@ -258,6 +306,90 @@ def subscription_command(name, url=None):
         for profile, values in assigned:
             print(f'warning: profile {profile} uses removed node {values["PROXY_NODE"]} from subscription {name}',
                   file=sys.stderr)
+    return 0
+
+
+def catalog_nodes(catalog):
+    for node in sorted(catalog['manual']):
+        yield 'manual', node
+    for source, subscription in sorted(catalog['subscriptions'].items()):
+        for node in sorted(subscription['nodes']):
+            yield source, node
+
+
+def proxy_menu(profile):
+    import proxies
+    try:
+        catalog = proxies.load_catalog()
+    except ValueError as error:
+        die(str(error))
+    nodes = list(catalog_nodes(catalog))
+    lines = [f'{source}/{node}' for source, node in nodes]
+    lines.extend(['+ Add manual nodes', '+ Import subscription', 'Update subscription'])
+    values = profiles.load_all()[profile]
+    current = values.get('PROXY_SUBSCRIPTION'), values.get('PROXY_NODE')
+    label = '/'.join(current) if all(current) else 'none'
+    if all(current) and current not in nodes:
+        label += ' (missing)'
+    index, _ = select_item(f'Intermediate proxy for {profile}: {label} (Enter selects, Esc/q cancels)', lines)
+    if index < len(nodes):
+        return proxy_catalog_command('assign', profile, *nodes[index])
+    if index == len(nodes):
+        path = input('Mihomo YAML file: ').strip()
+        return proxy_catalog_command('add', path) if path else 1
+    if index == len(nodes) + 1:
+        import getpass
+        name = input('Subscription name: ').strip()
+        if not name:
+            return 1
+        url = getpass.getpass('Subscription URL (hidden): ').strip()
+        return subscription_command(name, url) if url else 1
+    sources = sorted(catalog['subscriptions'])
+    if not sources:
+        die('no subscriptions to update')
+    index, _ = select_item('Update subscription (Enter updates, Esc/q cancels)', sources)
+    return subscription_command(sources[index])
+
+
+def proxy_catalog_command(command, *args):
+    import proxies
+    try:
+        if command == 'add':
+            nodes = proxies.parse_proxies(Path(args[0]).read_text())
+            proxies.add_manual_nodes(nodes)
+            print('added manual proxy node(s): ' + ', '.join(sorted(nodes)))
+        elif command == 'list':
+            catalog = proxies.load_catalog()
+            assigned = {}
+            for profile, values in profiles.load_all().items():
+                pair = values.get('PROXY_SUBSCRIPTION'), values.get('PROXY_NODE')
+                assigned.setdefault(pair, []).append(profile)
+            for pair in catalog_nodes(catalog):
+                suffix = f"  [{', '.join(assigned[pair])}]" if pair in assigned else ''
+                print(f'{pair[0]}/{pair[1]}{suffix}')
+        elif command == 'assign':
+            profile, source, node = args
+            path = profiles.profiles_dir() / f'{profile}.env'
+            if not profiles.NAME_RE.fullmatch(profile) or not path.is_file():
+                raise ValueError(f'profile {profile} not found')
+            catalog = proxies.load_catalog()
+            nodes = catalog['manual'] if source == 'manual' else catalog['subscriptions'].get(source, {}).get('nodes', {})
+            if node not in nodes:
+                raise ValueError(f'proxy node {source}/{node} not found')
+            if "'" in source or "'" in node:
+                raise ValueError('proxy source and node names cannot contain a single quote')
+            text = path.read_text()
+            text = re.sub(r'(?m)^\s*(?:PROXY_SUBSCRIPTION|PROXY_NODE)=.*(?:\n|$)', '', text)
+            path.write_text(text.rstrip() + f"\nPROXY_SUBSCRIPTION='{source}'\nPROXY_NODE='{node}'\n")
+        else:
+            profile, = args
+            path = profiles.profiles_dir() / f'{profile}.env'
+            if not profiles.NAME_RE.fullmatch(profile) or not path.is_file():
+                raise ValueError(f'profile {profile} not found')
+            text = re.sub(r'(?m)^\s*(?:PROXY_SUBSCRIPTION|PROXY_NODE)=.*(?:\n|$)', '', path.read_text())
+            path.write_text(text)
+    except (OSError, ValueError, IndexError) as error:
+        die(str(error))
     return 0
 
 
@@ -367,6 +499,24 @@ def launch(name, rest, force_build=False, verbose=False):
         die(f'AGENT must be one of {", ".join(profiles.AGENTS)} in {profile_file}')
     if not values.get('PROJECTS_DIR'):
         die(f'PROJECTS_DIR is not set in {profile_file}')
+    source, node = values.get('PROXY_SUBSCRIPTION', ''), values.get('PROXY_NODE', '')
+    if bool(source) != bool(node):
+        die(f'PROXY_SUBSCRIPTION and PROXY_NODE must both be set in {profile_file}')
+    selected_node = None
+    if source:
+        import proxies
+        try:
+            catalog = proxies.load_catalog()
+            nodes = catalog['manual'] if source == 'manual' else catalog['subscriptions'].get(source, {}).get('nodes', {})
+        except ValueError as error:
+            die(str(error))
+        if node not in nodes:
+            die(f'intermediate proxy {source}/{node} is missing; choose a replacement with: ai-box --set-proxy {name} SOURCE NODE')
+        try:
+            import yaml
+            selected_node = proxies.parse_proxies(yaml.safe_dump({'proxies': [nodes[node]]}))[node]
+        except (ValueError, TypeError):
+            die(f'intermediate proxy {source}/{node} is invalid; choose a replacement with: ai-box --set-proxy {name} SOURCE NODE')
     projects_dir = expand_path(values['PROJECTS_DIR'], 'PROJECTS_DIR')
     workspace = os.getcwd()
     check_not_home(projects_dir, 'PROJECTS_DIR')
@@ -394,6 +544,8 @@ def launch(name, rest, force_build=False, verbose=False):
     project = env['COMPOSE_PROJECT']
     env['AGENT'] = agent
     env['WORKSPACE_DIR'], env['PROJECTS_DIR'] = workspace, projects_dir
+    proxy_config_path = write_proxy_config(name, selected_node)
+    env['PROFILE_PROXY_CONFIG'] = str(proxy_config_path)
     env['HOST_SSH_DIR'] = expand_path(env['HOST_SSH_DIR'], 'HOST_SSH_DIR')
     env['HOST_UID'] = os.environ.get('HOST_UID', str(os.getuid()))
     env['HOST_GID'] = os.environ.get('HOST_GID', str(os.getgid()))
@@ -468,6 +620,12 @@ def launch(name, rest, force_build=False, verbose=False):
         # Compose config contains proxy credentials, so only its parsed address may leave this process.
         progress('Checking proxy and configuration')
         config = run(['config', '--format', 'json'], stdout=subprocess.PIPE, check=True).stdout
+        if selected_node:
+            try:
+                selected_node = pin_intermediate_proxy(selected_node)
+            except Exception:
+                die('intermediate proxy DNS lookup or address validation failed')
+            write_proxy_config(name, selected_node)
         resolved = subprocess.run([sys.executable, str(INFRA / 'proxy-resolve.py'), str(profile_file),
                                    running_proxy_ip(compose, env)],
                                   input=config, capture_output=True, env=env)
@@ -538,6 +696,22 @@ def main(argv):
         if len(args) != 2:
             die('usage: ai-box --update-subscription NAME')
         return subscription_command(args[1])
+    if args[0] == '--add-proxy':
+        if len(args) != 2:
+            die('usage: ai-box --add-proxy MIHOMO_YAML')
+        return proxy_catalog_command('add', args[1])
+    if args[0] == '--list-proxies':
+        if len(args) != 1:
+            die('usage: ai-box --list-proxies')
+        return proxy_catalog_command('list')
+    if args[0] == '--set-proxy':
+        if len(args) != 4:
+            die('usage: ai-box --set-proxy PROFILE SOURCE NODE')
+        return proxy_catalog_command('assign', *args[1:])
+    if args[0] == '--clear-proxy':
+        if len(args) != 2:
+            die('usage: ai-box --clear-proxy PROFILE')
+        return proxy_catalog_command('clear', args[1])
     if args[0] == '--down':
         if len(args) != 2:
             die('usage: ai-box --down PROFILE')

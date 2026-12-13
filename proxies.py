@@ -63,6 +63,16 @@ def load_catalog():
     return _catalog()
 
 
+def add_manual_nodes(nodes):
+    """Add validated parsed nodes to the manual catalog without replacing existing names."""
+    catalog = _catalog()
+    duplicate = set(catalog['manual']) & set(nodes)
+    if duplicate:
+        raise ValueError('manual proxy node already exists: ' + ', '.join(sorted(duplicate)))
+    catalog['manual'].update(nodes)
+    _write_catalog(catalog)
+
+
 def _write_catalog(value):
     path = _catalog_path()
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)

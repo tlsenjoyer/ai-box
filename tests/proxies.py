@@ -3,6 +3,9 @@
 import base64
 import json
 import os
+import pty
+import select
+import termios
 from pathlib import Path
 import subprocess
 import tempfile
@@ -93,8 +96,74 @@ class SubscriptionCLI(unittest.TestCase):
 
     def run_box(self, *args):
         return subprocess.run([str(ROOT / 'ai-box'), *args], env={**os.environ,
-            'XDG_CONFIG_HOME': str(self.config), 'XDG_STATE_HOME': str(self.state)},
+            'XDG_CONFIG_HOME': str(self.config), 'XDG_STATE_HOME': str(self.state), 'EDITOR': 'true'},
             capture_output=True, text=True, timeout=10)
+
+    def menu(self, *steps):
+        master, slave = pty.openpty()
+        self.addCleanup(os.close, master)
+        self.addCleanup(os.close, slave)
+        before = termios.tcgetattr(slave)
+        with subprocess.Popen([str(ROOT / 'ai-box')], stdin=slave, stdout=slave, stderr=slave,
+                              start_new_session=True, env={**os.environ,
+                              'XDG_CONFIG_HOME': str(self.config), 'XDG_STATE_HOME': str(self.state)}) as box:
+            screen = b''
+            try:
+                for prompt, keys in steps:
+                    frame = b''
+                    while prompt not in frame:
+                        self.assertTrue(select.select([master], [], [], 3)[0], screen)
+                        chunk = os.read(master, 65536)
+                        frame += chunk
+                        screen += chunk
+                    os.write(master, keys)
+                code = box.wait(timeout=5)
+                while select.select([master], [], [], 0)[0]:
+                    screen += os.read(master, 65536)
+            finally:
+                box.kill()
+        self.assertEqual(termios.tcgetattr(slave), before)
+        self.assertNotIn(b'supersecret', screen)
+        self.assertNotIn(b'private', screen)
+        return code, screen
+
+    def test_select_same_named_node_by_source_and_cancel_reassignment(self):
+        self.assertEqual(self.run_box('--new', 'work', 'claude').returncode, 0)
+        for source in ('first', 'second'):
+            self.assertEqual(self.run_box('--import-subscription', source, self.url).returncode, 0)
+        code, screen = self.menu((b'> work', b'p'), (b'second/alpha', b'\x1b[B\r'))
+        self.assertEqual(code, 0, screen)
+        self.assertIn(b'first/alpha', screen)
+        self.assertIn('second/alpha  [work]', self.run_box('--list-proxies').stdout)
+        code, screen = self.menu((b'> work', b'p'), (b'second/alpha', b'jq'))
+        self.assertNotEqual(code, 0)
+        self.assertIn('second/alpha  [work]', self.run_box('--list-proxies').stdout)
+
+    def test_menu_add_manual_node(self):
+        self.assertEqual(self.run_box('--new', 'work', 'claude').returncode, 0)
+        yaml = Path(self.tmp.name) / 'node.yaml'
+        yaml.write_bytes(Handler.body)
+        code, screen = self.menu((b'> work', b'p'), (b'Add manual', b'\r'),
+                                 (b'YAML file', os.fsencode(yaml) + b'\r'))
+        self.assertEqual(code, 0, screen)
+        self.assertIn('manual/alpha', self.run_box('--list-proxies').stdout)
+
+    def test_menu_import_refresh_warning_and_replacement(self):
+        self.assertEqual(self.run_box('--new', 'work', 'claude').returncode, 0)
+        code, screen = self.menu((b'> work', b'p'), (b'Import subscription', b'j\r'),
+                                 (b'Subscription name', b'feed\r'),
+                                 (b'URL', self.url.encode() + b'\r'))
+        self.assertEqual(code, 0, screen)
+        self.assertEqual(self.run_box('--set-proxy', 'work', 'feed', 'alpha').returncode, 0)
+        Handler.body = Handler.body.replace(b'alpha', b'beta')
+        code, screen = self.menu((b'> work', b'p'), (b'Update subscription', b'k\r'),
+                                 (b'> feed', b'\r'))
+        self.assertEqual(code, 0, screen)
+        self.assertIn(b'warning: profile work uses removed node alpha', screen)
+        code, screen = self.menu((b'> work', b'p'), (b'feed/beta', b'\r'))
+        self.assertEqual(code, 0, screen)
+        self.assertIn(b'feed/alpha (missing)', screen)
+        self.assertIn('feed/beta  [work]', self.run_box('--list-proxies').stdout)
 
     def test_import_sanitizes_provider_policy_and_stores_url_privately(self):
         result = self.run_box('--import-subscription', 'work', self.url)
@@ -131,6 +200,32 @@ class SubscriptionCLI(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(path.read_bytes(), before)
         self.assertNotIn('private', result.stdout + result.stderr)
+
+    def test_add_list_assign_and_clear_manual_proxy(self):
+        yaml = Path(self.tmp.name) / 'node.yaml'
+        yaml.write_text('proxies:\n  - {name: local-hop, type: socks5, server: hop.test, port: 1080, username: u, password: secret}\n')
+        self.assertEqual(self.run_box('--new', 'work', 'claude').returncode, 0)
+        self.assertEqual(self.run_box('--add-proxy', str(yaml)).returncode, 0)
+        result = self.run_box('--list-proxies')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('manual/local-hop', result.stdout)
+        self.assertNotIn('secret', result.stdout + result.stderr)
+        self.assertEqual(self.run_box('--set-proxy', 'work', 'manual', 'local-hop').returncode, 0)
+        profile = (self.config / 'ai-box' / 'profiles' / 'work.env').read_text()
+        self.assertIn("PROXY_SUBSCRIPTION='manual'", profile)
+        self.assertIn("PROXY_NODE='local-hop'", profile)
+        self.assertEqual(self.run_box('--clear-proxy', 'work').returncode, 0)
+        profile = (self.config / 'ai-box' / 'profiles' / 'work.env').read_text()
+        self.assertNotIn('\nPROXY_SUBSCRIPTION=', profile)
+
+    def test_selected_missing_node_fails_before_docker(self):
+        self.assertEqual(self.run_box('--new', 'work', 'claude').returncode, 0)
+        profile = self.config / 'ai-box' / 'profiles' / 'work.env'
+        profile.write_text(profile.read_text() + 'PROXY_SUBSCRIPTION=missing\nPROXY_NODE=gone\n')
+        result = self.run_box('work')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('missing/gone', result.stderr)
+        self.assertNotIn('SOCKS5', result.stderr)
 
 
 if __name__ == '__main__':

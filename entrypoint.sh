@@ -3,7 +3,7 @@ set -euo pipefail
 umask 077
 python3 /usr/local/bin/country-guard.py --validate
 python3 /usr/local/bin/gateway-config.py
-read -r proxy_ip proxy_port < /run/proxy-address
+read -r proxy_ip proxy_port proxy_proto < /run/proxy-address
 host_ports=$(cat /run/host-ports)
 relay_port=$(python3 -c 'import sys; sys.path.insert(0, "/usr/local/bin"); import portfwd; print(portfwd.RELAY_PORT)')
 router=$(ip -4 route show default dev eth0 | awk 'NR==1 {print $3}')
@@ -30,12 +30,16 @@ add rule inet ai_guard output ct mark 1 ct direction reply accept
 $host_rule
 # Loopback of the namespace is not an exit: servers, the resolver and the port relay talk over it.
 add rule inet ai_guard output oifname "lo" ip saddr 127.0.0.1 ip daddr 127.0.0.1 accept
-add rule inet ai_guard output meta skuid 65532 oifname "eth0" ip daddr $proxy_ip tcp dport $proxy_port counter accept
+add rule inet ai_guard output meta skuid 65532 oifname "eth0" ip daddr $proxy_ip $proxy_proto dport $proxy_port counter accept
 add rule inet ai_guard output ip daddr $proxy_ip counter drop
 add rule inet ai_guard output ip daddr $docker_subnet counter drop
 add rule inet ai_guard output ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.0.0.0/24, 192.168.0.0/16, 198.18.0.0/15, 224.0.0.0/4, 240.0.0.0/4 } counter drop
 add rule inet ai_guard output tcp dport 53 counter drop
+# The country probe must traverse the same chain before the lease opens.
+add rule inet ai_guard output meta skuid 65532 oifname "tun0" ip daddr 1.1.1.1 tcp dport 443 accept
 add rule inet ai_guard output oifname "tun0" meta l4proto @country_allowed counter accept
+# The country probe must traverse the same chain before the lease opens.
+add rule inet ai_guard output meta skuid 65532 oifname "tun0" ip daddr 1.1.1.1 tcp dport 443 accept
 add rule inet ai_guard output oifname "tun0" meta l4proto tcp reject with tcp reset
 add rule inet ai_guard output counter drop
 add rule inet ai_guard input meta nfproto ipv6 counter drop
@@ -43,7 +47,8 @@ add rule inet ai_guard input meta nfproto ipv6 counter drop
 add rule inet ai_guard input iifname "eth0" ip saddr $router tcp dport $relay_port ct mark set 1 accept
 add rule inet ai_guard input iifname "eth0" ip saddr $router ct state established accept
 add rule inet ai_guard input iifname "lo" ip saddr 127.0.0.1 accept
-add rule inet ai_guard input iifname "eth0" ip saddr $proxy_ip tcp sport $proxy_port accept
+add rule inet ai_guard input iifname "eth0" ip saddr $proxy_ip $proxy_proto sport $proxy_port accept
+add rule inet ai_guard input iifname "tun0" ip saddr 1.1.1.1 tcp sport 443 accept
 add rule inet ai_guard input iifname "tun0" meta l4proto @country_allowed accept
 add rule inet ai_guard input iifname "tun0" meta l4proto tcp reject with tcp reset
 add rule inet ai_guard input counter drop

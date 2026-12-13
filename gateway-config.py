@@ -70,16 +70,48 @@ def config(env):
     return host, port, 'socks5://' + quote(user, safe='') + ':' + quote(password, safe='') + f'@{host}:{port}'
 
 
-def mihomo_config(host, port, user, password):
+def mihomo_config(host, port, user, password, intermediate=None):
     """A profile-local Mihomo route. Linux TUN setup is owned by the gateway entrypoint."""
+    selected = ''
+    dialer = ''
+    if intermediate:
+        intermediate = dict(intermediate)
+        intermediate['name'] = 'selected-intermediate'
+        intermediate.pop('dialer-proxy', None)
+        selected = '  - ' + json.dumps(intermediate, ensure_ascii=False, separators=(',', ':')) + '\n'
+        dialer = '    dialer-proxy: selected-intermediate\n'
     return ("mode: rule\nlog-level: silent\nallow-lan: false\n"
-            "proxies:\n  - name: profile-egress\n    type: socks5\n"
+            "proxies:\n" + selected + "  - name: profile-egress\n    type: socks5\n"
             f"    server: {host}\n    port: {port}\n    udp: true\n"
-            f"    username: {json.dumps(user)}\n    password: {json.dumps(password)}\n"
+            f"    username: {json.dumps(user)}\n    password: {json.dumps(password)}\n" + dialer +
             "tun:\n  enable: true\n  device: tun0\n  file-descriptor: 3\n"
             "  stack: gvisor\n  mtu: 1500\n  inet4-address: [198.18.0.1/15]\n"
             "  auto-route: false\n  auto-detect-interface: false\n"
             "rules:\n  - MATCH,profile-egress\n")
+
+
+def intermediate_proxy(env):
+    """Read the launcher's private, importer-sanitized selected-node file, if configured."""
+    path = env.get('MIHOMO_PROXY_CONFIG')
+    if not path:
+        return None
+    try:
+        document = json.loads(Path(path).read_text())
+        nodes = document['proxies']
+        if set(document) != {'proxies'} or not isinstance(nodes, list) or len(nodes) > 1:
+            raise ValueError
+        if not nodes:
+            return None
+        node = nodes[0]
+        if (not isinstance(node, dict) or not isinstance(node.get('name'), str) or
+                not isinstance(node.get('type'), str) or not isinstance(node.get('server'), str) or
+                not isinstance(node.get('port'), int) or isinstance(node.get('port'), bool) or
+                not 1 <= node['port'] <= 65535):
+            raise ValueError
+        node['server'] = str(ipaddress.IPv4Address(node['server']))
+        return node
+    except (OSError, ValueError, KeyError, TypeError):
+        raise ValueError('invalid selected intermediate proxy configuration') from None
 
 
 def _csv(raw):
@@ -137,20 +169,22 @@ def main():
     except ValueError as error:
         raise SystemExit(str(error)) from None
     Path('/run/blocked-domains.conf').write_text('server:\n' + unbound_refusals(domains) if domains else '')
-    Path('/run/proxy-address').write_text(f'{host} {port}\n')
+    try:
+        intermediate = intermediate_proxy(os.environ)
+    except ValueError as error:
+        raise SystemExit(str(error)) from None
+    address, target_port, protocol = host, port, 'tcp'
+    if intermediate:
+        address, target_port = intermediate['server'], intermediate['port']
+        if intermediate['type'] in ('hysteria2', 'hysteria', 'tuic', 'wireguard'):
+            protocol = 'udp'
+    Path('/run/proxy-address').write_text(f'{address} {target_port} {protocol}\n')
     path = Path('/run/mihomo.yaml')
     path.unlink(missing_ok=True)
     with path.open('x') as stream:
-        stream.write(mihomo_config(host, port, _parse(proxy)[2], _parse(proxy)[3]))
+        route = mihomo_config(host, port, *_parse(proxy)[2:], intermediate)
+        stream.write(route)
     path.chmod(0o600)
     os.chown(path, 65532, 65532)
-    probe = Path('/run/country-curl.conf')
-    probe.unlink(missing_ok=True)
-    with probe.open('x') as stream:
-        stream.write('proxy = ' + json.dumps(proxy.replace('socks5://', 'socks5h://', 1)) + '\n')
-    probe.chmod(0o600)
-    os.chown(probe, 65532, 65532)
-
-
 if __name__ == '__main__':
     main()
