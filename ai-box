@@ -12,6 +12,7 @@ import secrets
 import select
 import shlex
 import signal
+import stat
 import string
 import subprocess
 import sys
@@ -47,6 +48,39 @@ USAGE = '''usage:
 def die(message):
     print(f'ai-box: {message}', file=sys.stderr)
     raise SystemExit(1)
+
+
+def _is_socket(path):
+    try:
+        return stat.S_ISSOCK(os.stat(path).st_mode)
+    except OSError:
+        return False
+
+
+def x11_clipboard_args(env):
+    """Return Compose run args to forward a local X11/WSLg clipboard socket when present."""
+    display = env.get('DISPLAY', '').strip()
+    x11_dir = Path(env['AI_BOX_X11_DIR']) if 'AI_BOX_X11_DIR' in env else Path('/tmp/.X11-unix')
+    if display:
+        match = re.fullmatch(r'(?:unix)?:(\d+)(?:\.\d+)?', display)
+        if not match:
+            return []
+        socket_name = f'X{match.group(1)}'
+        socket_path = x11_dir / socket_name
+    elif 'AI_BOX_X11_DIR' not in env and _is_socket(Path('/mnt/wslg/.X11-unix/X0')):
+        display = ':0'
+        socket_name = 'X0'
+        socket_path = Path('/mnt/wslg/.X11-unix/X0')
+    else:
+        return []
+    if not _is_socket(socket_path):
+        return []
+    # Unix domain socket connect() fails with EROFS on a read-only bind mount.
+    args = ['-v', f'{socket_path}:/tmp/.X11-unix/{socket_name}', '-e', f'DISPLAY={display}']
+    xauth = env.get('XAUTHORITY', '').strip()
+    if xauth and os.path.isfile(xauth):
+        args.extend(['-v', f'{xauth}:/run/ai-box-xauthority:ro', '-e', 'XAUTHORITY=/run/ai-box-xauthority'])
+    return args
 
 
 @contextlib.contextmanager
@@ -787,13 +821,14 @@ def launch(name, rest, force_build=False, verbose=False, diagnostics=None, shell
                 continue
             seen_targets.add(target_key)
             mount_args.extend(['-v', f'{host_path}:{container_path}:{mode}'])
+        clipboard_args = x11_clipboard_args(os.environ)
         run_flags = [] if interactive else ['-T']
         command = ['bash', *rest] if shell else [AGENT_COMMAND[agent], *rest]
         old = signal.signal(signal.SIGINT, signal.SIG_IGN)  # the agent owns Ctrl+C
         try:
             title = f'{name} (sh)' if shell else name
             with tmux_window_title(title, enabled=interactive and diagnostics is None):
-                return run(['run', '--rm', '--no-deps', *run_flags, *mount_args, *import_args, 'agent', *command]).returncode
+                return run(['run', '--rm', '--no-deps', *run_flags, *mount_args, *clipboard_args, *import_args, 'agent', *command]).returncode
         finally:
             signal.signal(signal.SIGINT, old)
     except subprocess.CalledProcessError as error:

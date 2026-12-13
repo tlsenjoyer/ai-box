@@ -226,6 +226,7 @@ mise use java@temurin-21
 Профиль с `AGENT=agy` запускает Antigravity CLI в том же образе. Импорт сессий для него не поддерживается.
 
 - **Вход и телеметрия** — см. [«Antigravity CLI» в «Как начать работу»](#antigravity-cli).
+- **Вставка скриншотов.** Если на хосте доступен локальный сокет X11/WSLg (`/tmp/.X11-unix/X*` или `/mnt/wslg/.X11-unix/X0`), `ai-box` автоматически пробрасывает его и переменную `DISPLAY` в контейнер (где установлен `xclip`), чтобы вставка изображений из буфера обмена Windows работала в CLI-агентах.
 - **Обновление.** Версия зафиксирована в `Dockerfile.agent` (`AGY_VERSION`, `AGY_URL`, `AGY_SHA512`). Новые значения возьмите из [манифеста](https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_amd64.json) и пересоберите образ.
 
 ### Windows Orca

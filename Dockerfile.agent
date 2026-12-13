@@ -11,7 +11,7 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     gh build-essential python3-pip bubblewrap tmux expect shellcheck poppler-utils \
     ffmpeg imagemagick ansible vim neovim openssh-client rsync openssl \
     iproute2 procps psmisc file less unzip zip xz-utils zstd python3-venv python3-dev \
-    pkg-config yt-dlp postgresql-client iputils-ping \
+    pkg-config yt-dlp postgresql-client iputils-ping xclip \
     && localedef -i en_US -f UTF-8 en_US.UTF-8 \
     && ln -s /usr/bin/fdfind /usr/local/bin/fd \
     && ln -sf /usr/bin/true /usr/local/bin/xdg-open

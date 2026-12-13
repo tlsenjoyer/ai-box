@@ -5,7 +5,7 @@ test "$(id -u)" -ne 0
 test "$(id -un)" = agent
 test "$HOME" = /home/agent
 test ! -e /home/claude && test ! -L /home/claude
-for command in rg fd tree ast-grep ctags jq yq htmlq pup pandoc sqlite3 curl http wget lynx w3m nc socat dig git gh gcc g++ make pip3 uv node npm bwrap tmux expect shellcheck pdftotext ffmpeg convert ansible vim nvim ssh scp sftp rsync openssl ip ps killall file less unzip zip xz zstd python3 pkg-config pnpm gitleaks yt-dlp psql go gofmt docker orca ping rtk mise; do
+for command in rg fd tree ast-grep ctags jq yq htmlq pup pandoc sqlite3 curl http wget lynx w3m nc socat dig git gh gcc g++ make pip3 uv node npm bwrap tmux expect shellcheck pdftotext ffmpeg convert ansible vim nvim ssh scp sftp rsync openssl ip ps killall file less unzip zip xz zstd python3 pkg-config pnpm gitleaks yt-dlp psql go gofmt docker orca ping rtk mise xclip; do
     command -v "$command" >/dev/null || { echo "FAIL: missing $command"; exit 1; }
 done
 for removed in tesseract java javac; do

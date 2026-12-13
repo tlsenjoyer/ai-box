@@ -7,6 +7,7 @@ from pathlib import Path
 import pty
 import re
 import select
+import socket
 import stat
 import subprocess
 import sys
@@ -129,7 +130,8 @@ if sys.argv[1:2] == ['display-message']:
                 'XDG_CONFIG_HOME': str(self.config), 'XDG_STATE_HOME': str(self.state),
                 'GIT_CONFIG_GLOBAL': str(self.tmp / 'gitconfig'), 'DOCKER_GID': '1000',
                 'CALLS': str(self.calls), 'EDITOR': str(self.bin / 'editor'), 'VISUAL': '',
-                'FAKE_DOH': '', 'TMUX': '', 'TMUX_PANE': '', **extra}
+                'FAKE_DOH': '', 'TMUX': '', 'TMUX_PANE': '',
+                'DISPLAY': '', 'XAUTHORITY': '', 'AI_BOX_X11_DIR': str(self.tmp / 'x11'), **extra}
 
     def run_box(self, *args, **extra):
         self.calls.unlink(missing_ok=True)
@@ -1295,6 +1297,53 @@ if sys.argv[1:2] == ['display-message']:
             with self.subTest(flags=flags):
                 _, calls = self.run_box(*flags)
                 self.assertNotIn('--progress=quiet', self.final_run(calls)['argv'])
+
+    def test_x11_clipboard_forwarding(self):
+        self.profile('work')
+        x11_dir = self.tmp / 'x11'
+        x11_dir.mkdir()
+
+        def bind_socket(name):
+            path = x11_dir / name
+            sock = socket.socket(socket.AF_UNIX)
+            sock.bind(str(path))
+            self.addCleanup(sock.close)
+            return path
+
+        x0 = bind_socket('X0')
+        result, calls = self.run_box('work', DISPLAY=':0')
+        self.assertEqual(result.returncode, 37, result.stderr)
+        argv = self.final_run(calls)['argv']
+        self.assertIn(f'{x0}:/tmp/.X11-unix/X0', self.run_mounts(self.final_run(calls)))
+        self.assertIn('DISPLAY=:0', argv)
+        self.assertNotIn('XAUTHORITY=/run/ai-box-xauthority', argv)
+
+        x1 = bind_socket('X1')
+        xauth = self.tmp / 'Xauthority'
+        xauth.write_text('cookie')
+        result, calls = self.run_box('work', DISPLAY=':1.0', XAUTHORITY=str(xauth))
+        self.assertEqual(result.returncode, 37, result.stderr)
+        run = self.final_run(calls)
+        argv = run['argv']
+        mounts = self.run_mounts(run)
+        self.assertIn(f'{x1}:/tmp/.X11-unix/X1', mounts)
+        self.assertIn(f'{xauth}:/run/ai-box-xauthority:ro', mounts)
+        self.assertIn('DISPLAY=:1.0', argv)
+        self.assertIn('XAUTHORITY=/run/ai-box-xauthority', argv)
+
+        (x11_dir / 'X2').write_text('not a socket')
+        for label, extra in (
+            ('remote-display', {'DISPLAY': 'localhost:10.0'}),
+            ('missing-socket', {'DISPLAY': ':9'}),
+            ('non-socket-file', {'DISPLAY': ':2'}),
+            ('empty-display', {'DISPLAY': ''}),
+        ):
+            with self.subTest(label=label):
+                result, calls = self.run_box('work', **extra)
+                self.assertEqual(result.returncode, 37, result.stderr)
+                run = self.final_run(calls)
+                self.assertFalse(any('/tmp/.X11-unix' in m for m in self.run_mounts(run)), run['argv'])
+                self.assertFalse(any(a.startswith('DISPLAY=') for a in run['argv']), run['argv'])
 
     def test_selector_cancel(self):
         self.selector_profiles()
