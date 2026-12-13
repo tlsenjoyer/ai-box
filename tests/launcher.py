@@ -556,6 +556,24 @@ class Launcher(unittest.TestCase):
         self.assertNotRegex(text, r'\x1b\[7m[^\n]*beta')
         self.assertIsNone(self.final_run(calls))
 
+    def test_selector_accepts_one_profile(self):
+        self.profile('only', agent='agy', EXPECTED_EXIT_COUNTRY='TR')
+        screen, code, calls = self.pick([b'\r'])
+        self.assertIn(b'only', screen)
+        self.assertIn(b'agy', screen)
+        self.assertIn(b'TR', screen)
+        self.assertEqual(code, 37)
+        self.assertIn('ai-box-only', self.final_run(calls)['argv'])
+
+    def test_selector_accepts_two_profiles(self):
+        self.profile('first')
+        self.profile('second', agent='agy')
+        screen, code, calls = self.pick([b'\x1b[B', b'\r'])
+        self.assertIn(b'first', screen)
+        self.assertIn(b'second', screen)
+        self.assertEqual(code, 37)
+        self.assertIn('ai-box-second', self.final_run(calls)['argv'])
+
     def test_selector_navigation(self):
         self.selector_profiles()
         cases = {
