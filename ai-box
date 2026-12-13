@@ -319,26 +319,22 @@ def proxy_catalog_command(command, *args):
                 nodes = catalog['manual'] if source == 'manual' else catalog['subscriptions'][source]['nodes']
                 for node in sorted(nodes):
                     print(f'{source}/{node}')
-        elif command == 'assign':
-            profile, source, node = args
-            path = profiles.profiles_dir() / f'{profile}.env'
-            if not profiles.NAME_RE.fullmatch(profile) or not path.is_file():
-                raise ValueError(f'profile {profile} not found')
-            catalog = proxies.load_catalog()
-            nodes = catalog['manual'] if source == 'manual' else catalog['subscriptions'].get(source, {}).get('nodes', {})
-            if node not in nodes:
-                raise ValueError(f'proxy node {source}/{node} not found')
-            if "'" in source or "'" in node:
-                raise ValueError('proxy source and node names cannot contain a single quote')
-            text = path.read_text()
-            text = re.sub(r'(?m)^\s*(?:PROXY_SUBSCRIPTION|PROXY_NODE)=.*(?:\n|$)', '', text)
-            path.write_text(text.rstrip() + f"\nPROXY_SUBSCRIPTION='{source}'\nPROXY_NODE='{node}'\n")
         else:
-            profile, = args
+            profile = args[0]
             path = profiles.profiles_dir() / f'{profile}.env'
             if not profiles.NAME_RE.fullmatch(profile) or not path.is_file():
                 raise ValueError(f'profile {profile} not found')
-            text = re.sub(r'(?m)^\s*(?:PROXY_SUBSCRIPTION|PROXY_NODE)=.*(?:\n|$)', '', path.read_text())
+            text = re.sub(r'(?m)^[ \t]*(?:export[ \t]+)?(?:PROXY_SUBSCRIPTION|PROXY_NODE)[ \t]*=.*(?:\n|$)',
+                          '', path.read_text())
+            if command == 'assign':
+                source, node = args[1:]
+                catalog = proxies.load_catalog()
+                nodes = catalog['manual'] if source == 'manual' else catalog['subscriptions'].get(source, {}).get('nodes', {})
+                if node not in nodes:
+                    raise ValueError(f'proxy node {source}/{node} not found')
+                if "'" in source or "'" in node:
+                    raise ValueError('proxy source and node names cannot contain a single quote')
+                text = text.rstrip() + f"\nPROXY_SUBSCRIPTION='{source}'\nPROXY_NODE='{node}'\n"
             path.write_text(text)
     except (OSError, ValueError, IndexError) as error:
         die(str(error))
@@ -477,7 +473,7 @@ def launch(name, rest, force_build=False, verbose=False):
     project = env['COMPOSE_PROJECT']
     env['AGENT'] = agent
     env['WORKSPACE_DIR'], env['PROJECTS_DIR'] = workspace, projects_dir
-    proxy_config_path = write_proxy_config(name, selected_node)
+    proxy_config_path = profiles.state_dir() / 'profiles' / name / 'proxies.json'
     env['PROFILE_PROXY_CONFIG'] = str(proxy_config_path)
     env['HOST_SSH_DIR'] = expand_path(env['HOST_SSH_DIR'], 'HOST_SSH_DIR')
     env['HOST_UID'] = os.environ.get('HOST_UID', str(os.getuid()))
@@ -558,7 +554,7 @@ def launch(name, rest, force_build=False, verbose=False):
                 selected_node = pin_intermediate_proxy(selected_node)
             except Exception:
                 die('intermediate proxy DNS lookup or address validation failed')
-            write_proxy_config(name, selected_node)
+        write_proxy_config(name, selected_node)
         resolved = subprocess.run([sys.executable, str(INFRA / 'proxy-resolve.py'), str(profile_file),
                                    running_proxy_ip(compose, env)],
                                   input=config, capture_output=True, env=env)

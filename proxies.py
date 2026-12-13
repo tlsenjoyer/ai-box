@@ -162,7 +162,7 @@ def _fetch(url):
 
 
 def _update(name, url=None):
-    if not _valid_name(name):
+    if name == 'manual' or not _valid_name(name):
         raise ValueError('invalid subscription name')
     catalog = _catalog()
     old = catalog['subscriptions'].get(name)

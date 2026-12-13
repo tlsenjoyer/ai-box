@@ -80,6 +80,19 @@ class SubscriptionCLI(unittest.TestCase):
         self.assertEqual(path.read_bytes(), before)
         self.assertNotIn('private', result.stdout + result.stderr)
 
+    def test_manual_source_cannot_be_shadowed_by_subscription(self):
+        result = self.run_box('--import-subscription', 'manual', self.url)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn('private', result.stderr)
+
+    def test_invalid_manual_node_does_not_expose_credentials(self):
+        yaml = Path(self.tmp.name) / 'node.yaml'
+        yaml.write_text('proxies: [{name: bad, type: http, server: hop.test, port: 0, password: topsecret}]')
+        result = self.run_box('--add-proxy', str(yaml))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn('topsecret', result.stderr + result.stdout)
+        self.assertNotIn('manual/bad', self.run_box('--list-proxies').stdout)
+
     def test_add_list_assign_and_clear_manual_proxy(self):
         yaml = Path(self.tmp.name) / 'node.yaml'
         yaml.write_text('proxies:\n  - {name: local-hop, type: socks5, server: hop.test, port: 1080, username: u, password: secret}\n')
@@ -96,6 +109,14 @@ class SubscriptionCLI(unittest.TestCase):
         self.assertEqual(self.run_box('--clear-proxy', 'work').returncode, 0)
         profile = (self.config / 'ai-box' / 'profiles' / 'work.env').read_text()
         self.assertNotIn('\nPROXY_SUBSCRIPTION=', profile)
+
+    def test_clear_removes_exported_selection(self):
+        self.assertEqual(self.run_box('--new', 'work', 'claude').returncode, 0)
+        profile = self.config / 'ai-box' / 'profiles' / 'work.env'
+        profile.write_text(profile.read_text() + 'export PROXY_SUBSCRIPTION=missing\nPROXY_NODE = gone\n')
+        self.assertEqual(self.run_box('--clear-proxy', 'work').returncode, 0)
+        self.assertNotIn('missing', profile.read_text())
+        self.assertNotIn('gone', profile.read_text())
 
     def test_selected_missing_node_fails_before_docker(self):
         self.assertEqual(self.run_box('--new', 'work', 'claude').returncode, 0)
