@@ -7,11 +7,13 @@ from pathlib import Path
 import pty
 import re
 import select
+import signal
 import socket
 import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 
@@ -794,6 +796,259 @@ if sys.argv[1:2] == ['display-message']:
         self.assertTrue(all('gateway-id' in argv for argv in bridge_calls), bridge_calls)
         # Nothing survives the session: the per-profile state file is gone.
         self.assertFalse(list(self.state.rglob('ports.json')))
+
+    def test_concurrent_port_bridges_do_not_race_or_clobber_state(self):
+        if str(ROOT) not in sys.path:
+            sys.path.insert(0, str(ROOT))
+        import portfwd
+
+        # Part A: concurrent write_state calls on the same state path must not race on a fixed .tmp name.
+        state_dir = self.state / 'ai-box' / 'profiles' / 'race'
+        state_path = state_dir / 'ports.json'
+        errors = []
+        barrier = threading.Barrier(2)
+
+        def writer():
+            bridge = portfwd.Bridge('gw', state_path)
+            try:
+                barrier.wait(timeout=5)
+                for _ in range(200):
+                    bridge.write_state()
+            except BaseException as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=writer) for _ in range(2)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=15)
+        self.assertEqual(errors, [])
+        self.assertEqual(json.loads(state_path.read_text())['container'], 'gw')
+        state_path.unlink(missing_ok=True)
+
+        # Part B: multiple bridge processes for the same profile elect one leader and fail over cleanly.
+        self.calls.unlink(missing_ok=True)
+        env = self.env(FAKE_INSPECT='172.18.0.2', PYTHONPATH=str(ROOT))
+        code = 'import sys, portfwd; portfwd.POLL_SECONDS = 0; sys.exit(portfwd.main(sys.argv))'
+
+        def spawn_bridge():
+            return subprocess.Popen(
+                [sys.executable, '-c', code, 'bridge', '--container', 'gateway-id', '--state', str(state_path)],
+                env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+
+        def wait_state_pid(expected_pid=None, timeout=5):
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                if state_path.exists():
+                    try:
+                        data = json.loads(state_path.read_text())
+                        if expected_pid is None or data.get('pid') == expected_pid:
+                            return data
+                    except (OSError, ValueError):
+                        pass
+                time.sleep(0.02)
+            self.fail(f'timed out waiting for ports.json (expected_pid={expected_pid})')
+
+        procs = []
+        try:
+            p1, p2 = spawn_bridge(), spawn_bridge()
+            procs.extend([p1, p2])
+            leader_pid = wait_state_pid()['pid']
+            self.assertIn(leader_pid, (p1.pid, p2.pid))
+            leader, standby = (p1, p2) if leader_pid == p1.pid else (p2, p1)
+
+            # Neither process crashes and leadership does not flip-flop.
+            sample_end = time.monotonic() + 0.4
+            while time.monotonic() < sample_end:
+                self.assertIsNone(leader.poll())
+                self.assertIsNone(standby.poll())
+                self.assertEqual(json.loads(state_path.read_text())['pid'], leader_pid)
+                time.sleep(0.02)
+
+            # Terminating standby leaves the leader and ports.json intact.
+            standby.terminate()
+            self.assertEqual(standby.wait(timeout=5), 0)
+            self.assertEqual(json.loads(state_path.read_text())['pid'], leader_pid)
+
+            # A new standby waits quietly, then takes over when the leader exits.
+            standby2 = spawn_bridge()
+            procs.append(standby2)
+            time.sleep(0.15)
+            self.assertIsNone(standby2.poll())
+            self.assertEqual(json.loads(state_path.read_text())['pid'], leader_pid)
+
+            leader.terminate()
+            self.assertEqual(leader.wait(timeout=5), 0)
+            wait_state_pid(expected_pid=standby2.pid, timeout=3)
+
+            standby2.terminate()
+            self.assertEqual(standby2.wait(timeout=5), 0)
+            self.assertFalse(state_path.exists())
+        finally:
+            for p in procs:
+                if p.poll() is None:
+                    p.terminate()
+                    try:
+                        p.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        p.kill()
+                        p.wait(timeout=5)
+                if p.stdout:
+                    p.stdout.close()
+                if p.stderr:
+                    p.stderr.close()
+
+    def test_port_bridge_exits_when_parent_dies(self):
+        self.calls.unlink(missing_ok=True)
+        state_path = self.state / 'ai-box' / 'profiles' / 'orphan' / 'ports.json'
+        parent_script = (
+            'import os, subprocess, sys, time\n'
+            'p = subprocess.Popen('
+            '[sys.executable, sys.argv[1], "bridge", "--container", "gateway-id", '
+            '"--state", sys.argv[2], "--parent-pid", str(os.getpid())], '
+            'stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, '
+            'start_new_session=True)\n'
+            'print(p.pid, flush=True)\n'
+            'time.sleep(30)\n'
+        )
+        parent = subprocess.Popen(
+            [sys.executable, '-c', parent_script, str(ROOT / 'portfwd.py'), str(state_path)],
+            env=self.env(FAKE_INSPECT='172.18.0.2'),
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        child_pid = None
+        try:
+            child_pid = int(parent.stdout.readline().strip())
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                if state_path.exists():
+                    try:
+                        if json.loads(state_path.read_text()).get('pid') == child_pid:
+                            break
+                    except (OSError, ValueError):
+                        pass
+                time.sleep(0.02)
+            else:
+                self.fail('bridge did not write state before parent SIGKILL')
+
+            os.kill(parent.pid, signal.SIGKILL)
+            parent.wait(timeout=5)
+
+            deadline = time.monotonic() + 3
+            while time.monotonic() < deadline:
+                try:
+                    os.kill(child_pid, 0)
+                except ProcessLookupError:
+                    break
+                time.sleep(0.05)
+            else:
+                self.fail(f'bridge child {child_pid} stayed alive after parent SIGKILL')
+            self.assertFalse(state_path.exists())
+        finally:
+            if parent.poll() is None:
+                parent.kill()
+                parent.wait(timeout=5)
+            if parent.stdout:
+                parent.stdout.close()
+            if parent.stderr:
+                parent.stderr.close()
+            if child_pid is not None:
+                try:
+                    os.kill(child_pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+
+    def test_port_forwarder_is_isolated_from_terminal_output_and_sigint(self):
+        self.profile('work')
+        self.calls.unlink(missing_ok=True)
+        state_path = self.state / 'ai-box' / 'profiles' / 'work' / 'ports.json'
+        pid, fd = pty.fork()
+        if pid == 0:
+            os.chdir(self.cwd)
+            os.execve(str(self.link), [str(self.link), 'work'],
+                      self.env(FAKE_RUN_DELAY='1.5', FAKE_INSPECT='172.18.0.2'))
+
+        screen = bytearray()
+        proc2 = None
+        bridge_pid = None
+        try:
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                if select.select([fd], [], [], 0.05)[0]:
+                    try:
+                        chunk = os.read(fd, 65536)
+                        if chunk:
+                            screen.extend(chunk)
+                    except OSError:
+                        pass
+                if b'Ready:' in screen and state_path.exists():
+                    try:
+                        bridge_pid = json.loads(state_path.read_text()).get('pid')
+                        if bridge_pid:
+                            break
+                    except (OSError, ValueError):
+                        pass
+            else:
+                self.fail('session or port bridge did not start in time')
+
+            self.assertNotEqual(os.getsid(bridge_pid), os.getsid(pid))
+            for fd_num in ('0', '1', '2'):
+                self.assertEqual(os.readlink(f'/proc/{bridge_pid}/fd/{fd_num}'), '/dev/null')
+
+            # Ctrl+C in the foreground PTY must not terminate the detached bridge.
+            os.write(fd, b'\x03')
+            time.sleep(0.2)
+            os.kill(bridge_pid, 0)
+            self.assertTrue(state_path.exists())
+
+            # Concurrent second session on the same profile runs cleanly with no traceback.
+            proc2 = subprocess.Popen(
+                [str(self.link), 'work'],
+                cwd=self.cwd,
+                env=self.env(FAKE_RUN_DELAY='1.0', FAKE_INSPECT='172.18.0.2', CALLS=str(self.calls) + '.2'),
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+
+            pty_code = None
+            deadline = time.monotonic() + 15
+            while time.monotonic() < deadline:
+                if select.select([fd], [], [], 0.05)[0]:
+                    try:
+                        chunk = os.read(fd, 65536)
+                        if chunk:
+                            screen.extend(chunk)
+                    except OSError:
+                        pass
+                done, status = os.waitpid(pid, os.WNOHANG)
+                if done:
+                    pty_code = os.waitstatus_to_exitcode(status)
+                    break
+            else:
+                self.fail('first PTY session did not exit')
+
+            out2, err2 = proc2.communicate(timeout=15)
+            self.assertEqual(pty_code, 37)
+            self.assertEqual(proc2.returncode, 37, err2)
+            pty_text = screen.decode(errors='replace')
+            self.assertNotIn('Traceback', pty_text + out2 + err2)
+            self.assertNotIn('portfwd.py', pty_text + out2 + err2)
+            self.assertFalse(state_path.exists())
+        finally:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            try:
+                done, _ = os.waitpid(pid, os.WNOHANG)
+                if not done:
+                    os.kill(pid, signal.SIGKILL)
+                    os.waitpid(pid, 0)
+            except ChildProcessError:
+                pass
+            if proc2 and proc2.poll() is None:
+                proc2.kill()
+                proc2.wait(timeout=5)
 
     # --- ai-box --ports ---------------------------------------------------------
     def write_ports_state(self, name, pid, forwarded=(), waiting=(), error=None):

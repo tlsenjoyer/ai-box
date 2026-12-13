@@ -7,11 +7,14 @@ session: about once a second it lists the namespace's listening sockets and keep
 on the host per port, delivering connections through the relay. A busy host port is retried later."""
 import argparse
 import asyncio
+import ctypes
+import fcntl
 import json
 import os
 import signal
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 RELAY_PORT = 17080
@@ -69,14 +72,41 @@ async def run_relay():
         await server.serve_forever()
 
 
+def set_parent_death_signal(signum):
+    """Ask the Linux kernel to deliver signum if our parent process dies."""
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        libc.prctl.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong]
+        libc.prctl(1, signum, 0, 0, 0)  # PR_SET_PDEATHSIG = 1
+    except (AttributeError, OSError):
+        pass
+
+
 class Bridge:
-    def __init__(self, container, state_path):
+    def __init__(self, container, state_path, parent_pid=None):
         self.container = container
         self.state_path = Path(state_path)
+        self.parent_pid = parent_pid
         self.listeners = {}  # port -> asyncio server
         self.waiting = {}  # port -> reason
         self.error = None
         self.gateway_ip = None
+        self._lock_fd = None
+
+    def try_acquire_lock(self):
+        """Claim exclusive leadership for this state_path without blocking."""
+        if self._lock_fd is not None:
+            return True
+        self.state_path.parent.mkdir(parents=True, exist_ok=True)
+        lock_path = self.state_path.with_name(self.state_path.name + '.lock')
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            os.close(fd)
+            return False
+        self._lock_fd = fd
+        return True
 
     def docker(self, *args):
         result = subprocess.run(['docker', *args], capture_output=True, text=True, timeout=10)
@@ -88,9 +118,18 @@ class Bridge:
         data = {'pid': os.getpid(), 'container': self.container, 'forwarded': sorted(self.listeners),
                 'waiting': sorted(self.waiting), 'error': self.error}
         self.state_path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = self.state_path.with_name(self.state_path.name + '.tmp')
-        temporary.write_text(json.dumps(data))
-        temporary.replace(self.state_path)
+        fd, temporary = tempfile.mkstemp(prefix=f'.{self.state_path.name}.', suffix='.tmp',
+                                         dir=self.state_path.parent)
+        try:
+            with os.fdopen(fd, 'w') as stream:
+                json.dump(data, stream)
+            os.replace(temporary, self.state_path)
+        except BaseException:
+            try:
+                os.unlink(temporary)
+            except OSError:
+                pass
+            raise
 
     async def deliver(self, port, reader, writer):
         try:
@@ -129,26 +168,41 @@ class Bridge:
 
     async def run(self):
         while True:
-            try:
-                await self.poll()
-                self.error = None
-            except (OSError, subprocess.SubprocessError) as error:
-                self.error = str(error)
-            self.write_state()
+            if self.parent_pid is not None and os.getppid() != self.parent_pid:
+                break
+            if self.try_acquire_lock():
+                try:
+                    await self.poll()
+                    self.error = None
+                except (OSError, subprocess.SubprocessError) as error:
+                    self.error = str(error)
+                try:
+                    self.write_state()
+                except OSError:
+                    pass
             await asyncio.sleep(POLL_SECONDS)
 
     def close(self):
         for server in self.listeners.values():
             server.close()
-        self.state_path.unlink(missing_ok=True)
+        if self._lock_fd is not None:
+            try:
+                self.state_path.unlink(missing_ok=True)
+            finally:
+                os.close(self._lock_fd)
+                self._lock_fd = None
 
 
-def run_bridge(container, state_path):
-    bridge = Bridge(container, state_path)
+def run_bridge(container, state_path, parent_pid=None):
+    bridge = Bridge(container, state_path, parent_pid=parent_pid)
     loop = asyncio.new_event_loop()
     task = loop.create_task(bridge.run())
     for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         loop.add_signal_handler(signum, task.cancel)
+    if parent_pid is not None:
+        set_parent_death_signal(signal.SIGTERM)
+        if os.getppid() != parent_pid:
+            task.cancel()
     try:
         loop.run_until_complete(task)
     except asyncio.CancelledError:
@@ -172,11 +226,12 @@ def main(argv):
     bridge = commands.add_parser('bridge')
     bridge.add_argument('--container', required=True)
     bridge.add_argument('--state', required=True)
+    bridge.add_argument('--parent-pid', type=int, default=None)
     args = parser.parse_args(argv[1:])
     if args.command == 'relay':
         asyncio.run(run_relay())
     else:
-        run_bridge(args.container, args.state)
+        run_bridge(args.container, args.state, parent_pid=args.parent_pid)
     return 0
 
 
