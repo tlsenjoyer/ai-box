@@ -178,7 +178,10 @@ class Launcher(unittest.TestCase):
         added = subprocess.run([str(self.link), '--add-proxy', str(node_file)], cwd=self.cwd, env=self.env(),
                                capture_output=True, text=True, timeout=10)
         self.assertEqual(added.returncode, 0, added.stderr)
-        self.profile('work', PROXY_SUBSCRIPTION="'manual'", PROXY_NODE="'hop'")
+        self.profile('work')
+        _, code, calls = self.pick([b'p', b'\r'], until=b'> work')
+        self.assertEqual(code, 0)
+        self.assertEqual(calls, [])
         result, calls = self.run_box('work', FAKE_DOH='{"Answer":[{"type":1,"data":"203.0.113.9"}]}')
         self.assertEqual(result.returncode, 37, result.stderr)
         config_path = Path(calls[0]['env']['PROFILE_PROXY_CONFIG'])
@@ -599,7 +602,7 @@ class Launcher(unittest.TestCase):
         self.assertEqual(calls, [])
 
     # --- interactive selection ----------------------------------------------
-    def pick(self, keys):
+    def pick(self, keys, until=b'gamma'):
         """Drive the selector under a pseudo-terminal; return (screen, exit code, calls)."""
         self.calls.unlink(missing_ok=True)
         pid, fd = pty.fork()
@@ -623,11 +626,14 @@ class Launcher(unittest.TestCase):
                     screen += data
                 if until and until in screen:
                     return
-        read(until=b'gamma')
+        read(until=until)
         initial = screen
         for key in keys:
             os.write(fd, key)
-            time.sleep(0.15)
+            if key == b'p':
+                read(until=b'Intermediate proxy for')
+            else:
+                time.sleep(0.15)
         read(wait=3)
         _, status = os.waitpid(pid, 0)
         calls = ([json.loads(line) for line in self.calls.read_text().splitlines()]
