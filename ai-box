@@ -24,6 +24,7 @@ AGENT_COMMAND = {'claude': 'claude', 'agy': 'agy'}
 USAGE = '''usage:
   ai-box                       choose a profile from a list
   ai-box PROFILE [ARGS...]     start the profile; ARGS go to its agent
+  ai-box --verbose PROFILE     show launch details
   ai-box --build PROFILE       rebuild images before starting the profile
   ai-box PROFILE --import-sessions [ARGS...]   (Claude Code profiles only)
   ai-box --new PROFILE AGENT   create a profile from the template (AGENT: claude or agy)
@@ -329,9 +330,8 @@ def down(name):
                            '-p', project, 'down'], env=env).returncode
 
 
-def build_images(compose, env, force=False):
-    config = subprocess.run([*compose, 'config', '--format', 'json'], stdout=subprocess.PIPE,
-                            check=True, text=True, env=env).stdout
+def build_images(compose, env, force=False, verbose=False, progress=print, run=None):
+    config = run(['config', '--format', 'json'], stdout=subprocess.PIPE, text=True, check=True).stdout
     services = json.loads(config)['services']
     fingerprint = hashlib.sha256(config.encode())
     # Compose's build context is the repository root. Hash its files so Dockerfile COPY inputs count too.
@@ -352,8 +352,11 @@ def build_images(compose, env, force=False):
     identities = {name: image.stdout.strip() for name, image in images.items()}
     saved = previous.get(str(INFRA), {})
     if not force and present and saved == {'inputs': key, 'images': identities}:
+        if verbose:
+            progress('Images are current; skipping build')
         return
-    subprocess.run([*compose, 'build'], check=True, env=env)
+    progress('Building images')
+    run(['build'], check=True)
     state.parent.mkdir(parents=True, exist_ok=True)
     images = {service['image']: subprocess.run(
         ['docker', 'image', 'inspect', '--format', '{{.Id}}', service['image']], capture_output=True,
@@ -362,7 +365,7 @@ def build_images(compose, env, force=False):
     state.write_text(json.dumps(previous))
 
 
-def launch(name, rest, force_build=False):
+def launch(name, rest, force_build=False, verbose=False):
     everyone = profiles.load_all()
     profile_file = profiles.profiles_dir() / f'{name}.env'
     if name not in everyone:
@@ -446,6 +449,35 @@ def launch(name, rest, force_build=False):
     env['HOST_BRIDGE_DIR'] = str(bridge_dir)
     env.setdefault('AI_BOX_ORCA', '')
     bridge = forwarder = None
+    tty = sys.stderr.isatty() and sys.stdout.isatty()
+    stage = ''
+
+    def progress(message):
+        nonlocal stage
+        stage = message
+        stream = sys.stderr
+        stream.write(('\r' if tty else 'ai-box: ') + message + ('\x1b[K' if tty else '\n'))
+        stream.flush()
+
+    def redact(message):
+        for key, value in values.items():
+            if re.search(r'PASS|TOKEN|SECRET|KEY|PROXY', key, re.I) and len(value) >= 3:
+                message = message.replace(value, '[redacted]')
+        return message
+
+    def compose_run(args, **kwargs):
+        if args[:1] == ['run']:
+            return subprocess.run([*compose, *args], env=env, **kwargs)
+        check = kwargs.pop('check', False)
+        result = subprocess.run([*compose, *args], env=env,
+                                 stdout=kwargs.pop('stdout', None if verbose else subprocess.PIPE),
+                                 stderr=subprocess.PIPE, **kwargs)
+        if verbose and result.stderr and result.returncode == 0:
+            sys.stderr.write(redact(result.stderr.decode(errors='replace')))
+        if result.returncode:
+            raise subprocess.CalledProcessError(result.returncode, [*compose, *args],
+                                                output=result.stdout, stderr=result.stderr)
+        return result
 
     def cleanup():
         for process in (forwarder, bridge):
@@ -466,31 +498,44 @@ def launch(name, rest, force_build=False):
                    '-f', str(INFRA / 'docker-compose.yml'), '-p', project]
 
         def run(args, **kwargs):
-            return subprocess.run([*compose, *args], env=env, **kwargs)
+            return compose_run(args, **kwargs)
 
         # Resolve the proxy name on the host so the gateway never needs a direct DNS exception.
-        # Only stdout is captured (it holds the credentials); Compose's own errors reach the terminal.
+        # Compose config contains proxy credentials, so only its parsed address may leave this process.
+        progress('Checking proxy and configuration')
         config = run(['config', '--format', 'json'], stdout=subprocess.PIPE, check=True).stdout
         resolved = subprocess.run([sys.executable, str(INFRA / 'proxy-resolve.py'), str(profile_file),
                                    running_proxy_ip(compose, env)],
                                   input=config, capture_output=True, env=env)
         if resolved.returncode != 0:
             sys.stderr.write(resolved.stderr.decode())
+            print(f'ai-box: {stage} failed', file=sys.stderr)
             return 1
         env['SOCKS5_RESOLVED_IP'] = resolved.stdout.decode().strip()
         run(['config', '--quiet'], check=True)
-        build_images(compose, env, force_build)
+        build_images(compose, env, force_build, verbose, progress, run)
+        progress('Starting gateway')
         run(['up', '-d', '--wait', 'vpn-gateway'], check=True)
         gateway_id = run(['ps', '-q', 'vpn-gateway'], stdout=subprocess.PIPE, text=True, check=True).stdout.split()[0]
         forwarder = start_port_forwarder(name, gateway_id)
+        if tty:
+            sys.stderr.write('\r\x1b[K')
+        country = values.get('EXPECTED_EXIT_COUNTRY')
+        print(f"Ready: profile {name}, agent {agent}" + (f", expected country {country}" if country else '') + ', gateway ready')
         old = signal.signal(signal.SIGINT, signal.SIG_IGN)  # the agent owns Ctrl+C
         try:
             return run(['run', '--rm', '--no-deps', *import_args, 'agent', AGENT_COMMAND[agent], *rest]).returncode
         finally:
             signal.signal(signal.SIGINT, old)
     except subprocess.CalledProcessError as error:
+        if error.stderr:
+            sys.stderr.write(redact(error.stderr.decode(errors='replace')))
+        if stage:
+            print(f'ai-box: {stage} failed', file=sys.stderr)
         return error.returncode or 1
     finally:
+        if tty:
+            sys.stderr.write('\n')
         cleanup()
 
 
@@ -504,10 +549,15 @@ def main(argv):
     if args[0] in ('-h', '--help'):
         print(USAGE)
         return 0
+    verbose = args[0] == '--verbose'
+    if verbose:
+        args = args[1:]
+        if not args:
+            die('usage: ai-box --verbose PROFILE [ARGS...]')
     if args[0] == '--build':
         if len(args) < 2:
             die('usage: ai-box --build PROFILE [ARGS...]')
-        return launch(args[1], args[2:], True)
+        return launch(args[1], args[2:], True, verbose)
     if args[0] == '--new':
         if len(args) != 3:
             die('usage: ai-box --new PROFILE AGENT')
@@ -546,7 +596,7 @@ def main(argv):
         return down(args[1])
     if args[0].startswith('-'):
         die(f'unknown option {args[0]}\n{USAGE}')
-    return launch(args[0], args[1:])
+    return launch(args[0], args[1:], verbose=verbose)
 
 
 if __name__ == '__main__':
