@@ -155,6 +155,27 @@ class Integrations(unittest.TestCase):
                     listener.close()
                     thread.join(timeout=5)
 
+    def test_powershell_clipboard_shim(self):
+        # The strings below are the scripts Claude Code passes to powershell.exe when it thinks it runs in WSL.
+        set_script = '[Console]::InputEncoding = [Text.Encoding]::UTF8; Set-Clipboard -Value ([Console]::In.ReadToEnd())'
+        get_script = '[Console]::OutputEncoding = [Text.Encoding]::UTF8; Get-Clipboard -Raw'
+        with tempfile.TemporaryDirectory() as raw:
+            tmp = Path(raw)
+            store = tmp / 'clipboard'
+            fake = tmp / 'xclip'
+            fake.write_text(f'#!/bin/sh\nfor a; do last=$a; done\n'
+                            f'if [ "$last" = -i ]; then cat > {store}; else cat {store}; fi\n')
+            fake.chmod(0o755)
+            env = {**os.environ, 'PATH': raw + ':' + os.environ['PATH']}
+            shim = [str(ROOT / 'powershell-clipboard.sh'), '-NoProfile', '-NonInteractive', '-Command']
+            subprocess.run([*shim, set_script], input='copied text', text=True, env=env, check=True)
+            self.assertEqual(store.read_text(), 'copied text')
+            result = subprocess.run([*shim, get_script], capture_output=True, text=True, env=env, check=True)
+            self.assertEqual(result.stdout, 'copied text')
+            result = subprocess.run([*shim, 'Remove-Item C:\\'], capture_output=True, text=True, env=env)
+            self.assertEqual(result.returncode, 127)
+            self.assertIn('not available in ai-box', result.stderr)
+
     def test_session_copy_and_retry(self):
         with tempfile.TemporaryDirectory() as raw:
             tmp = Path(raw)

@@ -249,6 +249,8 @@ mise use java@temurin-21
 
 Агент коммитит от имени и email из вашего `git config` на хосте. Чтобы войти в GitHub отдельным аккаунтом, откройте shell контейнера (см. «Остановка») и выполните `gh auth login --with-token`, передав токен через stdin.
 
+**Копирование выделения мышью.** Ядро WSL2 называется `…-microsoft-standard-WSL2`, поэтому Claude Code в контейнере считает, что работает в WSL, и копирует выделенный текст через `powershell.exe`. В образе вместо него лежит `powershell-clipboard.sh`: он передаёт в `xclip` только два вызова Claude Code (`Set-Clipboard` и `Get-Clipboard -Raw`), а на всё остальное отвечает, что PowerShell недоступен. Работает при проброшенном X11/WSLg (см. выше). Если после обновления Claude Code копирование снова пропало, сверьте строки скриптов в `tests/integrations.py` с новой версией.
+
 ### Antigravity CLI
 
 Профиль с `AGENT=agy` запускает Antigravity CLI в том же образе. Импорт сессий для него не поддерживается.
