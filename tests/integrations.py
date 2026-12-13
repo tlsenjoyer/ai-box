@@ -97,6 +97,64 @@ class Integrations(unittest.TestCase):
                     listener.close()
                     thread.join(timeout=5)
 
+    def test_ssh_through_http_proxy(self):
+        for reply, expected in [(b'HTTP/1.1 200 Connection established\r\n\r\n', b'0'),
+                                (b'HTTP/1.1 403 Forbidden\r\n\r\n', b'1')]:
+            with self.subTest(reply=reply), tempfile.TemporaryDirectory() as raw:
+                path = str(Path(raw) / 'control.sock')
+                listener = socket.socket()
+                listener.bind(('127.0.0.1', 0))
+                listener.listen(1)
+                port = listener.getsockname()[1]
+                seen = {}
+
+                def proxy():
+                    remote, _ = listener.accept()
+                    with remote:
+                        request = b''
+                        while not request.endswith(b'\r\n\r\n'):
+                            request += remote.recv(1)
+                        seen['request'] = request
+                        remote.sendall(reply)
+                        if expected == b'0':
+                            remote.sendall(b'SSH-2.0-fixture\r\n')
+                            remote.recv(1024)
+                            remote.sendall(b'ssh payload')
+                    listener.close()
+                thread = threading.Thread(target=proxy, daemon=True)
+                thread.start()
+                server = subprocess.Popen(['python3', str(ROOT / 'host-bridge.py'), '--serve', path])
+                try:
+                    for _ in range(100):
+                        if Path(path).exists():
+                            break
+                        time.sleep(.01)
+                    with socket.socket(socket.AF_UNIX) as conn:
+                        conn.settimeout(5)
+                        conn.connect(path)
+                        args = ['--http-proxy', f'127.0.0.1:{port}', 'node.example', '40000']
+                        request = json.dumps(dict(tool='connect', args=args, cwd=raw)).encode()
+                        conn.sendall(struct.pack('!I', len(request)) + request + b'SSH-2.0-client\r\n')
+                        conn.shutdown(socket.SHUT_WR)
+                        stream = conn.makefile('rb')
+                        received = b''
+                        while True:
+                            kind = stream.read(1)
+                            self.assertTrue(kind)
+                            data = stream.read(struct.unpack('!I', stream.read(4))[0])
+                            if kind == b'X':
+                                self.assertEqual(data, expected)
+                                break
+                            received += data
+                    self.assertTrue(seen['request'].startswith(b'CONNECT node.example:40000 HTTP/1.1\r\n'))
+                    if expected == b'0':
+                        self.assertIn(b'ssh payload', received)
+                finally:
+                    server.terminate()
+                    server.wait(timeout=5)
+                    listener.close()
+                    thread.join(timeout=5)
+
     def test_session_copy_and_retry(self):
         with tempfile.TemporaryDirectory() as raw:
             tmp = Path(raw)

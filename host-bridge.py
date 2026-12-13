@@ -51,12 +51,46 @@ def frame(stream, kind, data):
     stream.sendall(kind + struct.pack('!I', len(data)) + data)
 
 
-def connect_ssh(conn, args):
-    host, port = args
-    port = int(port)
+def parse_port(value):
+    port = int(value)
     if not 1 <= port <= 65535:
-        raise ValueError('invalid SSH port')
-    with socket.create_connection((host, port), timeout=15) as remote:
+        raise ValueError('invalid port')
+    return port
+
+
+def open_route(host, port, proxy):
+    """Connect from the host, directly or through an HTTP CONNECT proxy the host can reach."""
+    if not proxy:
+        return socket.create_connection((host, port), timeout=15)
+    proxy_host, _, proxy_port = proxy.rpartition(':')
+    if not proxy_host or any(c in host for c in '\r\n\t /@'):
+        raise ValueError('invalid proxy or host')
+    remote = socket.create_connection((proxy_host.strip('[]'), parse_port(proxy_port)), timeout=15)
+    try:
+        target = f'[{host}]:{port}' if ':' in host else f'{host}:{port}'
+        remote.sendall(f'CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n'.encode())
+        response = bytearray()
+        while not response.endswith(b'\r\n\r\n'):
+            part = remote.recv(1)
+            if not part or len(response) > 8192:
+                raise ValueError('proxy closed the connection')
+            response.extend(part)
+        status = response.split(b'\r\n', 1)[0].split()
+        if len(status) < 2 or not status[0].startswith(b'HTTP/') or status[1] != b'200':
+            raise ValueError('proxy refused CONNECT')
+        return remote
+    except BaseException:
+        remote.close()
+        raise
+
+
+def connect_ssh(conn, args):
+    proxy = None
+    if len(args) == 4 and args[0] == '--http-proxy':
+        proxy, args = args[1], args[2:]
+    host, port = args
+    port = parse_port(port)
+    with open_route(host, port, proxy) as remote:
         # Only SSH endpoints qualify for the direct host exception.
         banner = bytearray()
         for _ in range(50):
