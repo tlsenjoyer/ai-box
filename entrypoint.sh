@@ -2,7 +2,7 @@
 set -euo pipefail
 umask 077
 # shellcheck source=ensure-locale.sh
-source "$(dirname "$0")/ensure-locale.sh"
+source /usr/local/bin/ensure-locale.sh
 ensure_locale /tmp/locale
 python3 /usr/local/bin/country-guard.py --validate
 python3 /usr/local/bin/gateway-config.py
