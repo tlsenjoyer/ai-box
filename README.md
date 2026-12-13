@@ -93,6 +93,7 @@ ai-box personal
 ai-box                       # выбрать профиль из списка (стрелки или j/k, Enter)
 ai-box --new ИМЯ claude|agy  # создать профиль; имя — строчная латиница, цифры и «-»
 ai-box ИМЯ [АРГУМЕНТЫ…]      # запустить агента, аргументы уходят ему
+ai-box --check ИМЯ           # проверить маршрут без запуска агента
 ai-box --ports               # показать пробросы портов
 ai-box --down ИМЯ            # остановить профиль, данные сохраняются
 ai-box --add-proxy ФАЙЛ.yaml         # добавить ручные узлы в источник manual
@@ -102,6 +103,8 @@ ai-box --clear-proxy ИМЯ             # подключаться к выход
 ai-box --import-subscription ИМЯ URL # импортировать Mihomo-подписку с явным списком proxies
 ai-box --update-subscription ИМЯ     # обновить её локальную копию
 ```
+
+Команда `ai-box --check work` проверяет текущие настройки профиля и локальную копию узла во временном шлюзе. Активный сеанс продолжает работать. Проверки идут по порядку от конфигурации и промежуточного узла до аутентификации выходного SOCKS5, DNS через Unbound и страны выхода. Если промежуточный узел или `EXPECTED_EXIT_COUNTRY` не заданы, соответствующий этап получает статус `skipped`. При первом сбое команда показывает `failed`, помечает оставшиеся этапы как `skipped` и возвращает ненулевой код. Открытого TCP-порта для успешной проверки SOCKS5 недостаточно.
 
 Загрузка происходит только по команде импорта или обновления через сеть хоста. В каталог попадают только проверенные узлы, без маршрутов и DNS-политики поставщика. Последняя корректная копия хранится в `~/.config/ai-box/proxies.json` и используется локально.
 
@@ -257,6 +260,10 @@ docker exec -it CONTAINER_ID bash
 python3 tests/check.py
 python3 tests/integrations.py
 python3 tests/launcher.py
+python3 tests/proxies.py
+python3 tests/diagnostics.py  # нужен Docker
+python3 tests/mihomo.py       # нужен собранный образ ai-box-vpn-gateway
+python3 tests/refresh.py      # нужен собранный образ ai-box-vpn-gateway
 python3 tests/ports.py      # нужен Docker
 bash -n entrypoint.sh agent-entrypoint.sh tests/*.sh
 ```

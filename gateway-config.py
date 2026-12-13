@@ -87,7 +87,8 @@ def mihomo_config(host, port, user, password, intermediate=None, check=False):
         intermediate.pop('dialer-proxy', None)
         selected = '  - ' + json.dumps(intermediate, ensure_ascii=False, separators=(',', ':')) + '\n'
         dialer = '    dialer-proxy: selected-intermediate\n'
-    return (listener + "mode: rule\nlog-level: silent\nallow-lan: false\n"
+    level = 'info' if listener else 'silent'
+    return (listener + f"mode: rule\nlog-level: {level}\nallow-lan: false\n"
             "proxies:\n" + selected + "  - name: profile-egress\n    type: socks5\n"
             f"    server: {host}\n    port: {port}\n    udp: true\n"
             f"    username: {json.dumps(user)}\n    password: {json.dumps(password)}\n" + dialer +
@@ -170,6 +171,8 @@ def check_route():
     host, port, proxy = config(os.environ)
     user, password = (part.encode() for part in _parse(proxy)[2:])
     chained = intermediate_proxy(os.environ) is not None
+    if chained:
+        log = open('/run/mihomo-check.log', 'rb')
     os.setgroups([])
     os.setgid(65532)
     os.setuid(65532)
@@ -195,10 +198,15 @@ def check_route():
                 conn.sendall(b'\x05\x01\x00\x01' + socket.inet_aton(host) + port.to_bytes(2, 'big'))
                 if reply.read(4) != b'\x05\x00\x00\x01' or len(reply.read(6)) != 6:
                     raise ConnectionError
-                print('Intermediate: ok', flush=True)
-                stage = 'SOCKS5'
             conn.sendall(b'\x05\x01\x02')
-            if reply.read(2) != b'\x05\x02':
+            try:
+                method = reply.read(2)
+            finally:
+                # Mihomo accepts CONNECT optimistically. Confirm the outbound dial even for a silent exit.
+                if chained and b'match InPort(7891) using selected-intermediate' in log.read():
+                    print('Intermediate: ok', flush=True)
+                    stage = 'SOCKS5'
+            if stage != 'SOCKS5' or method != b'\x05\x02':
                 raise ConnectionError
             conn.sendall(b'\x01' + bytes([len(user)]) + user + bytes([len(password)]) + password)
             if reply.read(2) != b'\x01\x00':

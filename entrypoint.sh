@@ -74,7 +74,11 @@ cleanup() {
 }
 trap cleanup EXIT
 trap 'exit 143' TERM INT
-python3 /usr/local/bin/mihomo-run.py >/dev/null 2>&1 &
+mihomo_log=/dev/null
+if [[ ${AI_BOX_CHECK:-} == 1 ]]; then
+    mihomo_log=/run/mihomo-check.log
+fi
+python3 /usr/local/bin/mihomo-run.py >"$mihomo_log" 2>&1 &
 mihomo_pid=$!
 unbound -d -c /etc/unbound/gateway.conf &
 dns_pid=$!

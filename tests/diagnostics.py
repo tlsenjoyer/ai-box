@@ -42,15 +42,14 @@ with tempfile.TemporaryDirectory() as directory:
     docker('network', 'create', '--label', 'com.docker.compose.network=default',
            '--label', f'com.docker.compose.project={project}', network)
     try:
-        proxy = docker('run', '-d', '--network', network, '--name', project, '--entrypoint', 'python3',
+        silent = docker('run', '-d', '--network', network, '--name', project + '-silent', '--entrypoint', 'python3',
                        image, '-c', 'import socket,time; s=socket.socket(); s.bind(("",1080)); s.listen(); '
-                       'client,_=s.accept(); print("accepted",flush=True); time.sleep(60)')
-        ip = docker('inspect', '--format', '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}', proxy)
+                       'first,_=s.accept(); print("accepted",flush=True); second,_=s.accept(); time.sleep(60)')
+        silent_ip = docker('inspect', '--format', '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}', silent)
         profile.write_text(f'AGENT=claude\nPROJECTS_DIR=/tmp\nCOMPOSE_PROJECT={project}\n'
-                           f'SOCKS5_PROXY=socks5://test:test@{ip}:1080\n')
+                           f'SOCKS5_PROXY=socks5://test:test@{silent_ip}:1080\n')
         check('ok', 'skipped', 'failed', 'skipped', 'skipped')
-        assert docker('logs', proxy) == 'accepted'
-        docker('rm', '-f', project)
+        assert docker('logs', silent) == 'accepted'
         proxy = docker('run', '-d', '--network', network, '--name', project,
                        '-v', f'{ROOT}/tests/mock_socks5.py:/test:ro', '--entrypoint', 'python3', image, '-u', '/test')
         ip = docker('inspect', '--format', '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}', proxy)
@@ -67,22 +66,30 @@ with tempfile.TemporaryDirectory() as directory:
         compose.write_text(compose.read_text().replace('    volumes:', '    volumes:\n      - ./curl:/usr/bin/curl:ro', 1))
         profile.write_text(profile.read_text() + 'EXPECTED_EXIT_COUNTRY=US\n')
         check('ok', 'skipped', 'ok', 'ok', 'failed')
+        relay_config = root / 'relay.yaml'
+        relay_config.write_text('mixed-port: 1080\nallow-lan: true\nauthentication: [relay:relay-pass]\nmode: direct\n')
         relay = docker('run', '-d', '--network', network, '--name', project + '-relay',
-                       '-v', f'{ROOT}/tests/mock_socks5_forward.py:/test:ro', '--entrypoint', 'python3', image, '-u', '/test')
+                       '-v', f'{relay_config}:/relay.yaml:ro', '--entrypoint', 'mihomo', image, '-f', '/relay.yaml')
         hop = docker('inspect', '--format', '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}', relay)
         node = root / 'node.yaml'
-        node.write_text(f'proxies:\n  - {{name: relay, type: socks5, server: {hop}, port: 1080}}\n')
+        node.write_text(f'proxies:\n  - {{name: relay, type: socks5, username: relay, password: relay-pass, server: {hop}, port: 1080}}\n')
         subprocess.run([root / 'ai-box', '--add-proxy', node], env=env, check=True)
         subprocess.run([root / 'ai-box', '--set-proxy', 'work', 'manual', 'relay'], env=env, check=True)
         profile.write_text(profile.read_text().replace('COUNTRY=US', 'COUNTRY=NL'))
         check('ok', 'ok', 'ok', 'ok', 'ok')
-        assert f'CONNECT {ip} 1080' in docker('logs', relay)
+        assert f'accepted {hop}' in docker('logs', proxy)
         profile.write_text(profile.read_text().replace('test:test', 'test:invalid'))
         check('ok', 'ok', 'failed', 'skipped', 'skipped')
+        profile.write_text(profile.read_text().replace(ip + ':1080', silent_ip + ':1080'))
+        check('ok', 'ok', 'failed', 'skipped', 'skipped')
+        node.write_text(node.read_text().replace('relay-pass', 'bad-pass').replace('name: relay', 'name: bad'))
+        subprocess.run([root / 'ai-box', '--add-proxy', node], env=env, check=True)
+        subprocess.run([root / 'ai-box', '--set-proxy', 'work', 'manual', 'bad'], env=env, check=True)
+        check('ok', 'failed', 'skipped', 'skipped', 'skipped')
         docker('stop', '-t', '1', relay)
         check('ok', 'failed', 'skipped', 'skipped', 'skipped')
     finally:
-        subprocess.run(['docker', 'rm', '-f', project + '-relay'], capture_output=True)
+        subprocess.run(['docker', 'rm', '-f', project + '-relay', project + '-silent'], capture_output=True)
         subprocess.run(['docker', 'rm', '-f', project], capture_output=True)
         docker('network', 'rm', network)
         docker('image', 'rm', '--no-prune', image)
