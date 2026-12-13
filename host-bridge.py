@@ -13,7 +13,13 @@ import subprocess
 import sys
 import threading
 
-TOOLS = {'connect', 'ping', 'orca'}
+TOOLS = {'connect', 'ping', 'orca', 'clipboard'}
+# Writing through Windows PowerShell, unlike the WSLg X11 clipboard sync, puts copies into Win+V history.
+CLIPBOARD_SCRIPTS = {
+    'set': '[Console]::InputEncoding = [Text.Encoding]::UTF8; Set-Clipboard -Value ([Console]::In.ReadToEnd())',
+    'get': '[Console]::OutputEncoding = [Text.Encoding]::UTF8; Get-Clipboard -Raw',
+}
+WINDOWS_POWERSHELL = '/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe'
 CHILDREN = set()
 
 
@@ -166,6 +172,12 @@ def handle(conn):
                 args = translated
         if tool == 'ping':
             args = ping_args(args)
+        if tool == 'clipboard':
+            if len(args) != 1 or args[0] not in CLIPBOARD_SCRIPTS:
+                raise ValueError('clipboard takes set or get')
+            binary = shutil.which('powershell.exe') or (WINDOWS_POWERSHELL if os.path.isfile(WINDOWS_POWERSHELL) else None)
+            args = ['-NoProfile', '-NonInteractive', '-Command', CLIPBOARD_SCRIPTS[args[0]]]
+            cwd = '/mnt/c' if Path('/mnt/c').is_dir() else cwd  # avoids the UNC working-directory warning
         if not binary:
             raise ValueError('host tool unavailable')
         process = subprocess.Popen([binary, *args], cwd=cwd if Path(cwd).is_dir() else os.getcwd(), stdin=subprocess.PIPE,

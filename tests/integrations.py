@@ -155,26 +155,82 @@ class Integrations(unittest.TestCase):
                     listener.close()
                     thread.join(timeout=5)
 
+    # The scripts Claude Code passes to powershell.exe when it thinks it runs in WSL.
+    SET_SCRIPT = '[Console]::InputEncoding = [Text.Encoding]::UTF8; Set-Clipboard -Value ([Console]::In.ReadToEnd())'
+    GET_SCRIPT = '[Console]::OutputEncoding = [Text.Encoding]::UTF8; Get-Clipboard -Raw'
+
     def test_powershell_clipboard_shim(self):
-        # The strings below are the scripts Claude Code passes to powershell.exe when it thinks it runs in WSL.
-        set_script = '[Console]::InputEncoding = [Text.Encoding]::UTF8; Set-Clipboard -Value ([Console]::In.ReadToEnd())'
-        get_script = '[Console]::OutputEncoding = [Text.Encoding]::UTF8; Get-Clipboard -Raw'
         with tempfile.TemporaryDirectory() as raw:
             tmp = Path(raw)
-            store = tmp / 'clipboard'
-            fake = tmp / 'xclip'
-            fake.write_text(f'#!/bin/sh\nfor a; do last=$a; done\n'
-                            f'if [ "$last" = -i ]; then cat > {store}; else cat {store}; fi\n')
-            fake.chmod(0o755)
-            env = {**os.environ, 'PATH': raw + ':' + os.environ['PATH']}
+            xclip_store, bridge_store = tmp / 'xclip-clipboard', tmp / 'host-clipboard'
+            (tmp / 'xclip').write_text(f'#!/bin/sh\nfor a; do last=$a; done\n'
+                                       f'if [ "$last" = -i ]; then cat > {xclip_store}; else cat {xclip_store}; fi\n')
+            bridge = tmp / 'bridge'
+            bridge.write_text(f'#!/bin/sh\n[ -z "$BRIDGE_DOWN" ] || {{ echo down >&2; exit 1; }}\n'
+                              f'if [ "$1" = set ]; then cat > {bridge_store}; else cat {bridge_store}; fi\n')
+            for fake in (tmp / 'xclip', bridge):
+                fake.chmod(0o755)
+            env = {**os.environ, 'PATH': raw + ':' + os.environ['PATH'], 'AI_BOX_CLIPBOARD_BRIDGE': str(bridge)}
             shim = [str(ROOT / 'powershell-clipboard.sh'), '-NoProfile', '-NonInteractive', '-Command']
-            subprocess.run([*shim, set_script], input='copied text', text=True, env=env, check=True)
-            self.assertEqual(store.read_text(), 'copied text')
-            result = subprocess.run([*shim, get_script], capture_output=True, text=True, env=env, check=True)
-            self.assertEqual(result.stdout, 'copied text')
+
+            # The host bridge (Windows PowerShell, so Win+V history sees it) is preferred.
+            subprocess.run([*shim, self.SET_SCRIPT], input='copied\ntext\n', text=True, env=env, check=True)
+            self.assertEqual(bridge_store.read_text(), 'copied\ntext\n')
+            self.assertFalse(xclip_store.exists())
+            result = subprocess.run([*shim, self.GET_SCRIPT], capture_output=True, text=True, env=env, check=True)
+            self.assertEqual(result.stdout, 'copied\ntext\n')
+
+            # Without the bridge, the X11/WSLg clipboard is used.
+            env['BRIDGE_DOWN'] = '1'
+            subprocess.run([*shim, self.SET_SCRIPT], input='fallback', text=True, env=env, check=True)
+            self.assertEqual(xclip_store.read_text(), 'fallback')
+            result = subprocess.run([*shim, self.GET_SCRIPT], capture_output=True, text=True, env=env, check=True)
+            self.assertEqual(result.stdout, 'fallback')
+
             result = subprocess.run([*shim, 'Remove-Item C:\\'], capture_output=True, text=True, env=env)
             self.assertEqual(result.returncode, 127)
             self.assertIn('not available in ai-box', result.stderr)
+
+    def test_host_clipboard_runs_only_fixed_scripts(self):
+        with tempfile.TemporaryDirectory() as raw:
+            tmp = Path(raw)
+            fake = tmp / 'powershell.exe'
+            fake.write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" > {tmp}/args\ncat\n')
+            fake.chmod(0o755)
+            path = str(tmp / 'control.sock')
+            server = subprocess.Popen(['python3', str(ROOT / 'host-bridge.py'), '--serve', path],
+                                      env={**os.environ, 'PATH': raw + ':' + os.environ['PATH']})
+            try:
+                for _ in range(100):
+                    if Path(path).exists():
+                        break
+                    time.sleep(.01)
+
+                def call(args):
+                    with socket.socket(socket.AF_UNIX) as conn:
+                        conn.settimeout(5)
+                        conn.connect(path)
+                        request = json.dumps(dict(tool='clipboard', args=args, cwd=raw)).encode()
+                        conn.sendall(struct.pack('!I', len(request)) + request + 'текст'.encode())
+                        conn.shutdown(socket.SHUT_WR)
+                        stream = conn.makefile('rb')
+                        output = {b'O': b'', b'E': b'', b'X': b''}
+                        while not output[b'X']:
+                            kind = stream.read(1)
+                            output[kind] += stream.read(struct.unpack('!I', stream.read(4))[0])
+                        return output
+
+                self.assertEqual(call(['set']), {b'O': 'текст'.encode(), b'E': b'', b'X': b'0'})
+                self.assertEqual((tmp / 'args').read_text().splitlines(),
+                                 ['-NoProfile', '-NonInteractive', '-Command', self.SET_SCRIPT])
+                call(['get'])
+                self.assertEqual((tmp / 'args').read_text().splitlines()[-1], self.GET_SCRIPT)
+                for args in (['set', 'extra'], ['Remove-Item C:\\'], []):
+                    with self.subTest(args=args):
+                        self.assertEqual(call(args)[b'X'], b'1')
+            finally:
+                server.terminate()
+                server.wait(timeout=5)
 
     def test_session_copy_and_retry(self):
         with tempfile.TemporaryDirectory() as raw:
