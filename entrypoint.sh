@@ -65,18 +65,17 @@ ip route del default via "$router" dev eth0 2>/dev/null || true
 ip route replace default via "$router" dev eth0 metric 100
 cleanup() {
     trap - EXIT TERM INT
-    kill "${tunnel_pid:-}" "${dns_pid:-}" "${country_pid:-}" "${relay_pid:-}" 2>/dev/null || true
+    kill "${mihomo_pid:-}" "${dns_pid:-}" "${country_pid:-}" "${relay_pid:-}" 2>/dev/null || true
     wait 2>/dev/null || true
     # Never remove the firewall or routes on exit.
 }
 trap cleanup EXIT
 trap 'exit 143' TERM INT
-setpriv --reuid=65532 --regid=65532 --clear-groups --bounding-set=-all \
-    tun2socks --config /run/tunnel.yaml >/dev/null 2>&1 &
-tunnel_pid=$!
+python3 /usr/local/bin/mihomo-run.py >/dev/null 2>&1 &
+mihomo_pid=$!
 unbound -d -c /etc/unbound/gateway.conf &
 dns_pid=$!
-printf '%s\n' "$tunnel_pid" > /run/tunnel.pid
+printf '%s\n' "$mihomo_pid" > /run/mihomo.pid
 printf '%s\n' "$dns_pid" > /run/dns.pid
 python3 /usr/local/bin/country-guard.py &
 country_pid=$!
@@ -84,5 +83,5 @@ setpriv --reuid=65534 --regid=65534 --clear-groups --bounding-set=-all \
     python3 /usr/local/bin/portfwd.py relay &
 relay_pid=$!
 printf '%s\n' "$relay_pid" > /run/relay.pid
-wait -n "$tunnel_pid" "$dns_pid" "$country_pid" "$relay_pid" || true
+wait -n "$mihomo_pid" "$dns_pid" "$country_pid" "$relay_pid" || true
 exit 1

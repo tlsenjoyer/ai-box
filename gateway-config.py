@@ -70,6 +70,18 @@ def config(env):
     return host, port, 'socks5://' + quote(user, safe='') + ':' + quote(password, safe='') + f'@{host}:{port}'
 
 
+def mihomo_config(host, port, user, password):
+    """A profile-local Mihomo route. Linux TUN setup is owned by the gateway entrypoint."""
+    return ("mode: rule\nlog-level: silent\nallow-lan: false\n"
+            "proxies:\n  - name: profile-egress\n    type: socks5\n"
+            f"    server: {host}\n    port: {port}\n    udp: true\n"
+            f"    username: {json.dumps(user)}\n    password: {json.dumps(password)}\n"
+            "tun:\n  enable: true\n  device: tun0\n  file-descriptor: 3\n"
+            "  stack: gvisor\n  mtu: 1500\n  inet4-address: [198.18.0.1/15]\n"
+            "  auto-route: false\n  auto-detect-interface: false\n"
+            "rules:\n  - MATCH,profile-egress\n")
+
+
 def _csv(raw):
     """Items of a comma-separated setting; blanks around items are dropped, empty items are kept so they fail."""
     raw = (raw or '').strip()
@@ -126,10 +138,10 @@ def main():
         raise SystemExit(str(error)) from None
     Path('/run/blocked-domains.conf').write_text('server:\n' + unbound_refusals(domains) if domains else '')
     Path('/run/proxy-address').write_text(f'{host} {port}\n')
-    path = Path('/run/tunnel.yaml')
+    path = Path('/run/mihomo.yaml')
     path.unlink(missing_ok=True)
     with path.open('x') as stream:
-        stream.write('device: tun://tun0\nloglevel: silent\nproxy: ' + json.dumps(proxy) + '\n')
+        stream.write(mihomo_config(host, port, _parse(proxy)[2], _parse(proxy)[3]))
     path.chmod(0o600)
     os.chown(path, 65532, 65532)
     probe = Path('/run/country-curl.conf')
