@@ -16,7 +16,8 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 WATCH = ['WORKSPACE_DIR', 'PROJECTS_DIR', 'SOCKS5_RESOLVED_IP', 'BOX_HOSTNAME', 'GIT_AUTHOR_NAME',
          'GIT_AUTHOR_EMAIL', 'GIT_COMMITTER_NAME', 'GIT_COMMITTER_EMAIL', 'TZ', 'BOX_LOCALE',
-         'BLOCKED_DOMAINS', 'HOST_PORTS', 'AGENT', 'EXPECTED_EXIT_COUNTRY', 'HOST_SSH_DIR']
+         'BLOCKED_DOMAINS', 'HOST_PORTS', 'AGENT', 'EXPECTED_EXIT_COUNTRY', 'HOST_SSH_DIR',
+         'PROFILE_PROXY_CONFIG']
 FAKE_DOCKER = '''#!/usr/bin/env python3
 import json, os, sys, time
 argv = sys.argv[1:]
@@ -170,6 +171,23 @@ class Launcher(unittest.TestCase):
         self.assertEqual(run['env']['WORKSPACE_DIR'], str(self.cwd))
         self.assertEqual(run['env']['AGENT'], 'claude')
         self.assertIn(str(ROOT / 'docker-compose.yml'), run['argv'])
+
+    def test_launch_writes_private_persistent_selected_proxy_config(self):
+        node_file = self.tmp / 'node.yaml'
+        node_file.write_text('proxies:\n  - {name: hop, type: socks5, server: hop.example, port: 1080, username: user, password: private}\n')
+        added = subprocess.run([str(self.link), '--add-proxy', str(node_file)], cwd=self.cwd, env=self.env(),
+                               capture_output=True, text=True, timeout=10)
+        self.assertEqual(added.returncode, 0, added.stderr)
+        self.profile('work', PROXY_SUBSCRIPTION="'manual'", PROXY_NODE="'hop'")
+        result, calls = self.run_box('work')
+        self.assertEqual(result.returncode, 37, result.stderr)
+        config_path = Path(calls[0]['env']['PROFILE_PROXY_CONFIG'])
+        self.assertEqual(config_path, self.state / 'ai-box' / 'profiles' / 'work' / 'proxies.json')
+        self.assertEqual(config_path.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(config_path.parent.stat().st_mode & 0o777, 0o700)
+        config = json.loads(config_path.read_text())
+        self.assertEqual(config['proxies'][0]['name'], 'hop')
+        self.assertEqual(config['proxies'][0]['password'], 'private')
 
     def test_quiet_launch_hides_docker_chatter_and_keeps_agent_status(self):
         self.profile('work', EXPECTED_EXIT_COUNTRY='NL')

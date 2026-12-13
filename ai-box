@@ -220,6 +220,26 @@ def ports_state_file(name):
     return profiles.state_dir() / 'profiles' / name / 'ports.json'
 
 
+def write_proxy_config(name, node):
+    """Persist the selected sanitized node for a gateway's read-only bind mount."""
+    directory = profiles.state_dir() / 'profiles' / name
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    for path in (directory.parent.parent, directory.parent, directory):
+        path.chmod(0o700)
+    descriptor, temporary = tempfile.mkstemp(prefix='.proxy-config-', dir=directory)
+    try:
+        os.fchmod(descriptor, 0o600)
+        with os.fdopen(descriptor, 'w') as stream:
+            json.dump({'proxies': [node] if node else []}, stream, ensure_ascii=False, separators=(',', ':'))
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, directory / 'proxies.json')
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+    return directory / 'proxies.json'
+
+
 def start_port_forwarder(name, gateway_id):
     """Forward ports the profile starts listening on to the host loopback for the length of the session."""
     return subprocess.Popen([sys.executable, str(INFRA / 'portfwd.py'), 'bridge', '--container', gateway_id,
@@ -394,6 +414,7 @@ def launch(name, rest, force_build=False, verbose=False):
     source, node = values.get('PROXY_SUBSCRIPTION', ''), values.get('PROXY_NODE', '')
     if bool(source) != bool(node):
         die(f'PROXY_SUBSCRIPTION and PROXY_NODE must both be set in {profile_file}')
+    selected_node = None
     if source:
         import proxies
         try:
@@ -403,6 +424,11 @@ def launch(name, rest, force_build=False, verbose=False):
             die(str(error))
         if node not in nodes:
             die(f'intermediate proxy {source}/{node} is missing; choose a replacement with: ai-box --set-proxy {name} SOURCE NODE')
+        try:
+            import yaml
+            selected_node = proxies.parse_proxies(yaml.safe_dump({'proxies': [nodes[node]]}))[node]
+        except (ValueError, TypeError):
+            die(f'intermediate proxy {source}/{node} is invalid; choose a replacement with: ai-box --set-proxy {name} SOURCE NODE')
     projects_dir = expand_path(values['PROJECTS_DIR'], 'PROJECTS_DIR')
     workspace = os.getcwd()
     check_not_home(projects_dir, 'PROJECTS_DIR')
@@ -430,6 +456,7 @@ def launch(name, rest, force_build=False, verbose=False):
     project = env['COMPOSE_PROJECT']
     env['AGENT'] = agent
     env['WORKSPACE_DIR'], env['PROJECTS_DIR'] = workspace, projects_dir
+    env['PROFILE_PROXY_CONFIG'] = str(write_proxy_config(name, selected_node))
     env['HOST_SSH_DIR'] = expand_path(env['HOST_SSH_DIR'], 'HOST_SSH_DIR')
     env['HOST_UID'] = os.environ.get('HOST_UID', str(os.getuid()))
     env['HOST_GID'] = os.environ.get('HOST_GID', str(os.getgid()))
