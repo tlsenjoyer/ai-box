@@ -1,9 +1,12 @@
 """Local catalog and safe import of Mihomo proxy subscriptions."""
+import base64
 import json
 import os
 from pathlib import Path
+import re
 import tempfile
-from urllib.parse import urlsplit
+from uuid import UUID
+from urllib.parse import parse_qsl, unquote, urlsplit
 from urllib.request import Request, urlopen
 
 import yaml
@@ -21,12 +24,20 @@ PROXY_FIELDS = {'name', 'type', 'server', 'port', 'username', 'password', 'ciphe
                 'up', 'down', 'ports', 'version', 'ca', 'certificate', 'private-key', 'heartbeat-interval',
                 'ws-opts', 'grpc-opts', 'h2-opts', 'http-opts', 'reality-opts', 'smux', 'ech-opts',
                 'password', 'token', 'flow', 'client-id', 'hy2-opts', 'obfs-opts', 'udp-over-tcp',
-                'interface-name', 'ip-version', 'tfo', 'mptcp', 'routing-mark'}
+                'ip-version', 'tfo', 'mptcp', 'xhttp-opts', 'encryption', 'bbr-profile'}
 NESTED_FIELDS = {'path', 'headers', 'host', 'mode', 'service-name', 'servername', 'public-key', 'short-id',
                  'fingerprint', 'password', 'obfs', 'auth', 'auth-str', 'key', 'id', 'cert', 'private-key',
                  'alpn', 'allow-insecure', 'disable-sni', 'initial-window-size', 'max-frame-size', 'padding',
                  'plugin', 'plugin-opts', 'up', 'down', 'bandwidth', 'receive-window', 'enable', 'no-delay',
-                 'heartbeat-interval', 'min-streams', 'protocol', 'udp', 'fast-open'}
+                 'heartbeat-interval', 'min-streams', 'protocol', 'udp', 'fast-open', 'Host',
+                 'support-x25519mlkem768', 'reuse-settings', 'max-connections', 'max-concurrency',
+                 'c-max-reuse-times', 'h-max-request-times', 'h-max-reusable-secs', 'h-keep-alive-period',
+                 'Accept', 'Origin', 'Referer', 'Accept-Language', 'no-grpc-header', 'x-padding-bytes',
+                 'x-padding-obfs-mode', 'x-padding-key', 'x-padding-header', 'x-padding-placement',
+                 'x-padding-method', 'uplink-http-method', 'session-placement', 'session-key', 'session-table',
+                 'session-length', 'seq-placement', 'seq-key', 'uplink-data-placement', 'uplink-data-key',
+                 'uplink-chunk-size', 'sc-max-each-post-bytes', 'sc-min-posts-interval-ms'}
+DOMAIN_RE = profiles._gateway_config().DOMAIN_RE
 
 
 def _valid_name(value):
@@ -115,12 +126,16 @@ def parse_proxies(text):
     _no_aliases(text)
     try:
         document = yaml.load(text, Loader=_UniqueLoader)
-    except (yaml.YAMLError, ValueError, TypeError):
+    except (yaml.YAMLError, ValueError, TypeError, RecursionError, OverflowError):
         raise ValueError('invalid Mihomo YAML') from None
     if not isinstance(document, dict) or not isinstance(document.get('proxies'), list):
         raise ValueError('subscription must contain an explicit proxies list')
+    return _validated_nodes(document['proxies'])
+
+
+def _validated_nodes(items):
     nodes = {}
-    for item in document['proxies']:
+    for item in items:
         if not isinstance(item, dict):
             raise ValueError('invalid proxy entry')
         name, kind = item.get('name'), item.get('type')
@@ -145,8 +160,81 @@ def parse_proxies(text):
     return nodes
 
 
+def _share_link(line):
+    if (re.search(r'[\s\x00-\x1f\x7f]|%(?![\da-fA-F]{2})', line)
+            or line.count('#') != 1):
+        raise ValueError
+    uri = urlsplit(line)
+    if (uri.scheme not in ('vless', 'hysteria2') or uri.path not in ('', '/')
+            or uri.netloc.count('@') != 1 or not uri.username or uri.password is not None
+            or not uri.hostname or not DOMAIN_RE.fullmatch(uri.hostname)):
+        raise ValueError
+    credential = unquote(uri.username, errors='strict')
+    node = dict(name=unquote(uri.fragment, errors='strict'), type=uri.scheme,
+                server=uri.hostname, port=uri.port)
+    options = {}
+    for key, value in parse_qsl(uri.query, strict_parsing=True, keep_blank_values=True, errors='strict'):
+        if not value or key in options or not value.isprintable():
+            raise ValueError
+        options[key] = value
+    if 'sni' in options and not DOMAIN_RE.fullmatch(options['sni'].lower()):
+        raise ValueError
+    if not credential.isprintable():
+        raise ValueError
+    if uri.scheme == 'vless':
+        if (str(UUID(credential)) != credential.lower() or options.pop('encryption', 'none') != 'none'
+                or options.pop('type', 'tcp') != 'tcp'):
+            raise ValueError
+        node.update(uuid=credential, network='tcp')
+        security = options.pop('security', 'none')
+        if security == 'tls':
+            node['tls'] = True
+            if 'sni' in options:
+                node['servername'] = options.pop('sni')
+            if 'fp' in options:
+                if options['fp'] not in ('chrome', 'firefox', 'safari', 'ios', 'android', 'edge'):
+                    raise ValueError
+                node['client-fingerprint'] = options.pop('fp')
+            if 'flow' in options:
+                if options.pop('flow') != 'xtls-rprx-vision':
+                    raise ValueError
+                node['flow'] = 'xtls-rprx-vision'
+        elif security != 'none':
+            raise ValueError
+    else:
+        node['password'] = credential
+        if 'sni' in options:
+            node['sni'] = options.pop('sni')
+        if 'obfs' in options:
+            if options.pop('obfs') != 'salamander' or 'obfs-password' not in options:
+                raise ValueError
+            node.update({'obfs': 'salamander', 'obfs-password': options.pop('obfs-password')})
+    if options:
+        raise ValueError
+    return node
+
+
+def _subscription(text):
+    if not re.fullmatch(r'[A-Za-z0-9+/=_\r\n-]+', text):
+        return parse_proxies(text)
+    try:
+        encoded = text.replace('\r', '').replace('\n', '')
+        if '=' not in encoded:
+            encoded += '=' * (-len(encoded) % 4)
+        data = base64.b64decode(encoded, altchars=b'-_', validate=True)
+        if base64.b64encode(data).decode() != encoded.translate(str.maketrans('-_', '+/')):
+            raise ValueError
+        lines = data.decode().replace('\r\n', '\n').removesuffix('\n').split('\n')
+        return _validated_nodes([_share_link(line) for line in lines])
+    except ValueError:
+        raise ValueError('invalid or unsupported Base64 subscription') from None
+
+
 def _fetch(url):
-    parsed = urlsplit(url)
+    try:
+        parsed = urlsplit(url)
+    except ValueError:
+        raise ValueError('invalid subscription URL') from None
     if parsed.scheme not in ('https', 'http') or not parsed.hostname or parsed.username or parsed.password:
         raise ValueError('subscription URL must be HTTP or HTTPS without embedded credentials')
     try:
@@ -158,7 +246,10 @@ def _fetch(url):
         raise ValueError('subscription download failed') from None
     if len(data) > 5 * 1024 * 1024:
         raise ValueError('subscription is too large')
-    return data.decode('utf-8')
+    try:
+        return data.decode('utf-8')
+    except UnicodeError:
+        raise ValueError('subscription must be UTF-8') from None
 
 
 def _update(name, url=None):
@@ -170,7 +261,7 @@ def _update(name, url=None):
         if not isinstance(old, dict) or not old.get('url'):
             raise ValueError('subscription not found')
         url = old['url']
-    nodes = parse_proxies(_fetch(url))
+    nodes = _subscription(_fetch(url))
     removed = sorted(set(old.get('nodes', {})) - set(nodes)) if isinstance(old, dict) else []
     catalog['subscriptions'][name] = {'url': url, 'nodes': nodes}
     _write_catalog(catalog)
