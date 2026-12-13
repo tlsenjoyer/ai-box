@@ -51,6 +51,19 @@ class Checks(unittest.TestCase):
             with self.subTest(uri=uri), self.assertRaises(ValueError):
                 module.config({'SOCKS5_PROXY': uri})
 
+    def test_mihomo_config_keeps_authenticated_proxy_and_managed_tun(self):
+        config = module.mihomo_config('203.0.113.1', 1080, 'u:s', 'p$')
+        self.assertIn('type: socks5', config)
+        self.assertIn('server: 203.0.113.1', config)
+        self.assertIn('username: "u:s"', config)
+        self.assertIn('password: "p$"', config)
+        self.assertIn('file-descriptor: 3', config)
+        self.assertIn('auto-route: false', config)
+        self.assertIn('stack: gvisor', config)
+        self.assertIn('udp: true', config)
+        self.assertIn('MATCH,profile-egress', config)
+        self.assertNotIn('allow-lan: true', config)
+
     def test_host_ports_setting(self):
         self.assertEqual(module.host_ports({}), [])
         self.assertEqual(module.host_ports({'HOST_PORTS': ''}), [])

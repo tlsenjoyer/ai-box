@@ -11,7 +11,8 @@
 | Закрытая политика firewall | PASS | В отдельном gateway namespace без TUN: прямые TCP/UDP/Docker DNS заблокированы; вырос drop counter, capture на eth0 = 0, drops = 0; повторная установка правил проходит |
 | Country state machine | PASS | Фиктивные ответы curl: совпадение, несовпадение, смена IP/восстановление; реальный nft lease истекает без проверяющего процесса |
 | Сборка gateway | PASS | Обновлённый образ собран локально |
-| Запуск шлюза с TUN | PASS | `tests/tun.sh` запущен с Compose-equivalent capabilities/device rule: in-container TUN создан, unprivileged tun2socks и DNS живы, маршрут через `tun0`, IPv6 выключен |
+| Запуск шлюза с TUN | PASS | `tests/tun.sh` с Compose-equivalent capabilities/device rule: Mihomo подключён к `tun0` через переданный fd, работает с UID 65532 без effective capabilities, маршрут через `tun0`, IPv6 выключен |
+| Маршрут Mihomo через управляемый SOCKS5 и отказ без утечек | PASS | `tests/mihomo.py`: Docker-шлюз отправляет HTTP через локальный аутентифицированный SOCKS5; после остановки SOCKS5 HTTP и DNS блокируются, TCP/UDP-захвата на `eth0` вне SOCKS endpoint нет |
 | Сборка рабочего образа / ClawGod / mise Java / весь CLI | PASS | `tests/installed.sh`: установлен стандартный ClawGod/native Claude, Java и Go запускаются без сети от непривилегированного UID; обязательные CLI и Docker Compose доступны |
 | Windows Orca CLI с хоста WSL | PASS | Найден работающий exe; `status --json` сообщил доступный desktop runtime 1.4.298. Пользователь сообщил версию приложения 1.4.301; обновление не выполнялось |
 | Браузер Orca из контейнера | PASS | Контейнер создал страницу в существующей Orca и выполнил JavaScript; `/tmp/claude-box-orca-browser-test.log`. Внешняя Orca не обновлялась |
