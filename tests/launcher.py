@@ -42,7 +42,7 @@ if 'run' in argv:
     print(os.environ.get('FAKE_AGENT_OUTPUT', ''))
     time.sleep(float(os.environ.get('FAKE_RUN_DELAY', '0')))
 if os.environ.get('FAKE_DOCKER_CHATTER') and any(command in argv for command in ('build', 'up')):
-    print('ordinary Docker output')
+    print(os.environ['FAKE_DOCKER_CHATTER'] + ' ordinary Docker output')
 if os.environ.get('FAKE_DOCKER_ERROR') and any(command in argv for command in ('config', 'build', 'up')):
     print(os.environ['FAKE_DOCKER_ERROR'], file=sys.stderr)
     sys.exit(42)
@@ -248,6 +248,13 @@ class Launcher(unittest.TestCase):
         self.assertIn('failed', result.stderr)
         self.assertNotIn('private-password', result.stdout + result.stderr)
         self.assertNotIn('private-user', result.stdout + result.stderr)
+
+    def test_verbose_redacts_separate_credentials_in_docker_output(self):
+        self.profile('work', proxy='socks5://private-user:private-password@203.0.113.1:1080')
+        result, _ = self.run_box('--verbose', 'work', FAKE_DOCKER_CHATTER='private-user private-password')
+        self.assertEqual(result.returncode, 37, result.stderr)
+        self.assertNotIn('private-', result.stdout + result.stderr)
+        self.assertIn('ordinary Docker output', result.stdout + result.stderr)
 
     def test_tty_launch_updates_progress_and_prints_ready_line_before_agent(self):
         self.profile('work', EXPECTED_EXIT_COUNTRY='NL')
