@@ -5,6 +5,7 @@ import hashlib
 import os
 from pathlib import Path
 import pty
+import re
 import select
 import stat
 import subprocess
@@ -14,10 +15,10 @@ import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
-WATCH = ['WORKSPACE_DIR', 'PROJECTS_DIR', 'SOCKS5_RESOLVED_IP', 'BOX_HOSTNAME', 'GIT_AUTHOR_NAME',
+WATCH = ['WORKSPACE_DIR', 'SOCKS5_RESOLVED_IP', 'BOX_HOSTNAME', 'GIT_AUTHOR_NAME',
          'GIT_AUTHOR_EMAIL', 'GIT_COMMITTER_NAME', 'GIT_COMMITTER_EMAIL', 'TZ', 'BOX_LOCALE',
-         'BLOCKED_DOMAINS', 'HOST_PORTS', 'AGENT', 'EXPECTED_EXIT_COUNTRY', 'HOST_SSH_DIR',
-         'PROFILE_PROXY_CONFIG']
+         'BLOCKED_DOMAINS', 'HOST_PORTS', 'AGENT', 'EXPECTED_EXIT_COUNTRY',
+         'PROFILE_PROXY_CONFIG', 'DOCKER_BUILDKIT', 'COMPOSE_DOCKER_CLI_BUILD']
 FAKE_DOCKER = '''#!/usr/bin/env python3
 import json, os, sys, time
 argv = sys.argv[1:]
@@ -47,6 +48,11 @@ if 'run' in argv and 'vpn-gateway' in argv:
 if 'run' in argv:
     print(os.environ.get('FAKE_AGENT_OUTPUT', ''))
     time.sleep(float(os.environ.get('FAKE_RUN_DELAY', '0')))
+if 'build' in argv and os.environ.get('FAKE_BUILD_STREAM_GATE'):
+    print('build step private-password started', flush=True)
+    deadline = time.time() + 10
+    while not os.path.exists(os.environ['FAKE_BUILD_STREAM_GATE']) and time.time() < deadline:
+        time.sleep(0.05)
 if os.environ.get('FAKE_DOCKER_CHATTER') and any(command in argv for command in ('build', 'up')):
     print(os.environ['FAKE_DOCKER_CHATTER'] + ' ordinary Docker output')
 if os.environ.get('FAKE_DOCKER_ERROR') and any(command in argv for command in ('config', 'build', 'up')):
@@ -91,6 +97,13 @@ class Launcher(unittest.TestCase):
         (self.bin / 'docker').write_text(FAKE_DOCKER)
         (self.bin / 'curl').write_text('#!/bin/sh\ntouch "$CALLS.lookup"\nprintf "%s" "$FAKE_DOH"\n')
         (self.bin / 'editor').write_text('#!/bin/sh\nprintf "%s\\n" "$1" > "$CALLS.editor"\n')
+        (self.bin / 'tmux').write_text('''#!/usr/bin/env python3
+import json, os, sys
+with open(os.environ['CALLS'] + '.tmux', 'a') as f:
+    f.write(json.dumps(sys.argv[1:]) + '\\n')
+if sys.argv[1:2] == ['display-message']:
+    print(os.environ.get('FAKE_TMUX_STATE', '1\\tbash'))
+''')
         for tool in self.bin.iterdir():
             tool.chmod(0o755)
         (self.tmp / 'gitconfig').write_text('[user]\n\tname = Host Person\n\temail = host@example.com\n')
@@ -105,7 +118,7 @@ class Launcher(unittest.TestCase):
 
     def profile(self, name, agent='claude', proxy='socks5://u:p@203.0.113.1:1080', **extra):
         self.profiles.mkdir(parents=True, exist_ok=True)
-        values = {'AGENT': agent, 'PROJECTS_DIR': '~/dev', 'SOCKS5_PROXY': f"'{proxy}'", **extra}
+        values = {'AGENT': agent, 'SOCKS5_PROXY': f"'{proxy}'", **extra}
         values = {k: v for k, v in values.items() if v is not None}
         path = self.profiles / f'{name}.env'
         path.write_text(''.join(f'{k}={v}\n' for k, v in values.items()))
@@ -116,10 +129,11 @@ class Launcher(unittest.TestCase):
                 'XDG_CONFIG_HOME': str(self.config), 'XDG_STATE_HOME': str(self.state),
                 'GIT_CONFIG_GLOBAL': str(self.tmp / 'gitconfig'), 'DOCKER_GID': '1000',
                 'CALLS': str(self.calls), 'EDITOR': str(self.bin / 'editor'), 'VISUAL': '',
-                'FAKE_DOH': '', **extra}
+                'FAKE_DOH': '', 'TMUX': '', 'TMUX_PANE': '', **extra}
 
     def run_box(self, *args, **extra):
         self.calls.unlink(missing_ok=True)
+        (self.tmp / 'calls.tmux').unlink(missing_ok=True)
         (self.tmp / 'calls.lookup').unlink(missing_ok=True)
         result = subprocess.run([str(self.link), *args], cwd=self.cwd, env=self.env(**extra),
                                 capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=60)
@@ -186,8 +200,10 @@ class Launcher(unittest.TestCase):
         self.assertEqual(stat.S_IMODE(self.profiles.stat().st_mode), 0o700)
         text = path.read_text()
         self.assertIn('\nAGENT=claude\n', '\n' + text)
-        self.assertIn('\nPROJECTS_DIR=~/dev\n', '\n' + text)
+        self.assertNotIn('PROJECTS_DIR', text)
+        self.assertNotIn('HOST_SSH_DIR', text)
         # Defaults are visible but commented out.
+        self.assertIn('\n#MOUNTS=~/dev,~/.ssh:/home/agent/.ssh,~/.orca,~/.codex/sessions:ro\n', text)
         self.assertIn('\n#TZ=Europe/Amsterdam\n', text)
         self.assertIn('\n#BOX_LOCALE=en_US.UTF-8\n', text)
         self.assertIn('\n#ALLOW_SHARED_PROXY=0\n', text)
@@ -233,7 +249,7 @@ class Launcher(unittest.TestCase):
                                capture_output=True, text=True, timeout=10)
         self.assertEqual(added.returncode, 0, added.stderr)
         self.profile('work')
-        _, code, calls = self.pick([b'p', b'\r'], until=b'> work')
+        _, code, calls = self.pick([b'p', b'\r'], until=b'work')
         self.assertEqual(code, 0)
         self.assertEqual(calls, [])
         result, calls = self.run_box('work', FAKE_DOH='{"Answer":[{"type":1,"data":"203.0.113.9"}]}')
@@ -248,15 +264,36 @@ class Launcher(unittest.TestCase):
         self.assertEqual(config['proxies'][0]['servername'], 'hop.example')
         self.assertEqual(config['proxies'][0]['password'], 'private')
 
-    def test_quiet_launch_hides_docker_chatter_and_keeps_agent_status(self):
+    def test_quiet_launch_hides_docker_chatter_and_keeps_agent_stdout_clean(self):
         self.profile('work', EXPECTED_EXIT_COUNTRY='NL')
-        result, _ = self.run_box('work', '--flag', 'value with spaces', FAKE_DOCKER_CHATTER='1')
+        result, calls = self.run_box('work', '--flag', 'value with spaces',
+                                     FAKE_DOCKER_CHATTER='1', FAKE_AGENT_OUTPUT='{"models":["neon"]}')
         self.assertEqual(result.returncode, 37)
         self.assertNotIn('ordinary Docker output', result.stdout + result.stderr)
-        self.assertIn('work', result.stdout)
-        self.assertIn('claude', result.stdout)
-        self.assertIn('NL', result.stdout)
-        self.assertIn('expected', result.stdout)
+        self.assertNotIn('Ready:', result.stdout)
+        self.assertEqual(result.stdout.strip(), '{"models":["neon"]}')
+        run_argv = self.final_run(calls)['argv']
+        self.assertIn('-T', run_argv)
+
+    def test_noninteractive_home_cwd_uses_workspace_fallback_without_mounting_home(self):
+        self.profile('work')
+        for cwd in (self.home, self.home.parent):
+            with self.subTest(cwd=cwd):
+                self.cwd = cwd
+                result, calls = self.run_box('work', FAKE_AGENT_OUTPUT='ok')
+                self.assertEqual(result.returncode, 37, result.stderr)
+                self.assertEqual(result.stdout.strip(), 'ok')
+                run_call = self.final_run(calls)
+                self.assertEqual(run_call['env']['WORKSPACE_DIR'], '/workspace')
+                mounts = self.run_mounts(run_call)
+                self.assertFalse(any(m.startswith(f'{cwd}:') for m in mounts), mounts)
+
+    def test_interactive_home_cwd_is_still_refused(self):
+        self.profile('work')
+        code, screen, calls = self.run_pty(['work'], cwd=self.home)
+        self.assertNotEqual(code, 0)
+        self.assertIn('home directory', screen)
+        self.assertIsNone(self.final_run(calls))
 
     def test_verbose_is_before_profile_and_shows_docker_output_without_changing_args(self):
         self.profile('work')
@@ -318,7 +355,9 @@ class Launcher(unittest.TestCase):
         self.assertIn('\r', text)
         self.assertIn('Ready: profile work, agent claude, expected country NL, gateway ready', text)
         self.assertLess(text.index('gateway ready'), text.index('agent started'))
-        self.assertEqual(self.final_run(self.read_calls())['argv'][-3:], ['claude', '--flag', 'kept'])
+        run_argv = self.final_run(self.read_calls())['argv']
+        self.assertNotIn('-T', run_argv)
+        self.assertEqual(run_argv[-3:], ['claude', '--flag', 'kept'])
 
     def test_build_is_skipped_after_success_and_forced_by_option(self):
         self.profile('work')
@@ -335,6 +374,56 @@ class Launcher(unittest.TestCase):
         result, calls = self.run_box('--build', 'work')
         self.assertEqual(result.returncode, 37, result.stderr)
         self.assertEqual(len([c for c in calls if 'build' in c['argv']]), 1)
+
+    def test_build_enables_buildkit_and_streams_redacted_progress_live(self):
+        self.profile('work', proxy='socks5://private-user:private-password@203.0.113.1:1080')
+        # Quiet default launch enables BuildKit without --progress=plain or chatter.
+        result, calls = self.run_box('work', FAKE_DOCKER_CHATTER='1')
+        self.assertEqual(result.returncode, 37, result.stderr)
+        build = [c for c in calls if 'build' in c['argv']][0]
+        self.assertEqual(build['env']['DOCKER_BUILDKIT'], '1')
+        self.assertEqual(build['env']['COMPOSE_DOCKER_CLI_BUILD'], '1')
+        self.assertNotIn('--progress=plain', build['argv'])
+        self.assertNotIn('ordinary Docker output', result.stdout + result.stderr)
+
+        # Both --verbose and explicit --build stream live output with --progress=plain and redaction.
+        for flags in (('--verbose',), ('--build',), ('--build', '--verbose')):
+            with self.subTest(flags=flags):
+                gate = self.tmp / f'gate-{"-".join(flags)}'
+                gate.unlink(missing_ok=True)
+                self.calls.unlink(missing_ok=True)
+                proc = subprocess.Popen(
+                    [str(self.link), *flags, 'work'],
+                    cwd=self.cwd,
+                    env=self.env(FAKE_IMAGES='missing', FAKE_BUILD_STREAM_GATE=str(gate),
+                                 FAKE_AGENT_OUTPUT='agent-ok'),
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                )
+                err_buf = b''
+                deadline = time.time() + 10
+                while time.time() < deadline:
+                    if select.select([proc.stderr], [], [], 0.05)[0]:
+                        chunk = os.read(proc.stderr.fileno(), 4096)
+                        if chunk:
+                            err_buf += chunk
+                        if b'build step [redacted] started' in err_buf:
+                            break
+                    if proc.poll() is not None:
+                        break
+                gate.touch()
+                out_rest, err_rest = proc.communicate(timeout=10)
+                err_text = (err_buf + err_rest).decode()
+                out_text = out_rest.decode()
+                self.assertEqual(proc.returncode, 37, err_text)
+                self.assertIn('build step [redacted] started', err_buf.decode())
+                self.assertNotIn('private-password', err_text + out_text)
+                self.assertEqual(out_text.strip(), 'agent-ok')
+                build = [c for c in self.read_calls() if 'build' in c['argv']][-1]
+                self.assertEqual(build['env']['DOCKER_BUILDKIT'], '1')
+                self.assertEqual(build['env']['COMPOSE_DOCKER_CLI_BUILD'], '1')
+                self.assertIn('--progress=plain', build['argv'])
 
     def test_build_retries_after_failure_and_when_an_image_is_missing(self):
         self.profile('work')
@@ -355,13 +444,11 @@ class Launcher(unittest.TestCase):
         self.assertNotIn('ai-box-work', self.final_run(calls)['argv'])
 
     def test_required_settings(self):
-        for missing in ('AGENT', 'PROJECTS_DIR'):
-            with self.subTest(missing=missing):
-                self.profile('work', **{missing: None})
-                result, calls = self.run_box('work')
-                self.assertNotEqual(result.returncode, 0)
-                self.assertIn(missing, result.stderr)
-                self.assertIsNone(self.final_run(calls))
+        self.profile('work', AGENT=None)
+        result, calls = self.run_box('work')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('AGENT', result.stderr)
+        self.assertIsNone(self.final_run(calls))
         self.profile('work', AGENT='gemini')
         result, _ = self.run_box('work')
         self.assertNotEqual(result.returncode, 0)
@@ -369,15 +456,62 @@ class Launcher(unittest.TestCase):
         result, _ = self.run_box('absent')
         self.assertNotEqual(result.returncode, 0)
 
-    def test_projects_dir_expansion_and_home_guard(self):
+    def run_mounts(self, run_call):
+        argv = run_call['argv']
+        return [argv[i + 1] for i, arg in enumerate(argv) if arg == '-v' and i + 1 < len(argv)]
+
+    def test_mounts_default_skips_missing_and_maps_existing(self):
+        self.profile('work')
+        # ~/dev and ~/.ssh exist in setUp; ~/.orca and ~/.codex/sessions do not.
+        result, calls = self.run_box('work')
+        self.assertEqual(result.returncode, 37, result.stderr)
+        mounts = self.run_mounts(self.final_run(calls))
+        self.assertIn(f'{self.cwd}:{self.cwd}', mounts)
+        self.assertIn(f'{self.home / "dev"}:{self.home / "dev"}:rw', mounts)
+        self.assertIn(f'{self.home / ".ssh"}:/home/agent/.ssh:rw', mounts)
+        self.assertFalse(any('.orca' in m or '.codex' in m for m in mounts), mounts)
+        # Creating ~/.codex/sessions picks it up as :ro on the next launch.
+        (self.home / '.codex' / 'sessions').mkdir(parents=True)
+        _, calls = self.run_box('work')
+        mounts = self.run_mounts(self.final_run(calls))
+        self.assertIn(f'{self.home / ".codex/sessions"}:{self.home / ".codex/sessions"}:ro', mounts)
+
+    def test_mounts_custom_empty_dedup_and_validation(self):
+        (self.home / 'extra').mkdir()
+        self.profile('work', MOUNTS=f"'~/extra:/opt/extra:ro,{self.cwd}:/elsewhere:ro'")
+        _, calls = self.run_box('work')
+        mounts = self.run_mounts(self.final_run(calls))
+        self.assertIn(f'{self.home / "extra"}:/opt/extra:ro', mounts)
+        # Running inside ~/dev deduplicates container target with WORKSPACE_DIR.
+        self.cwd = self.home / 'dev'
         self.profile('work')
         _, calls = self.run_box('work')
-        self.assertEqual(self.final_run(calls)['env']['PROJECTS_DIR'], str(self.home / 'dev'))
-        for bad in ('~', str(self.home), str(self.home.parent), 'relative/dir'):
+        mounts = self.run_mounts(self.final_run(calls))
+        dev_targets = [m for m in mounts if m.split(':')[1] == str(self.home / 'dev')]
+        self.assertEqual(len(dev_targets), 1, mounts)
+        # Empty MOUNTS disables extra mounts, keeping only WORKSPACE_DIR.
+        self.profile('work', MOUNTS='')
+        _, calls = self.run_box('work')
+        mounts = self.run_mounts(self.final_run(calls))
+        self.assertEqual(mounts, [f'{self.cwd}:{self.cwd}'])
+        # Invalid entries fail before Docker.
+        for bad in ('~', str(self.home), str(self.home.parent), '/', 'relative/dir',
+                    '~/dev:relative/target', '~/dev:rx', '~/dev,,~/extra', '~/dev:/a:rw:extra'):
             with self.subTest(bad=bad):
-                self.profile('work', PROJECTS_DIR=bad)
+                self.profile('work', MOUNTS=f"'{bad}'")
                 result, calls = self.run_box('work')
                 self.assertNotEqual(result.returncode, 0)
+                self.assertIn('MOUNTS', result.stderr)
+                self.assertIsNone(self.final_run(calls))
+
+    def test_removed_mount_settings_are_refused(self):
+        for key in ('PROJECTS_DIR', 'HOST_SSH_DIR'):
+            with self.subTest(key=key):
+                self.profile('work', **{key: '~/dev'})
+                result, calls = self.run_box('work')
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(key, result.stderr)
+                self.assertIn('MOUNTS', result.stderr)
                 self.assertIsNone(self.final_run(calls))
 
     def test_shared_proxy_guard_sees_the_legacy_split_fields(self):
@@ -435,7 +569,7 @@ class Launcher(unittest.TestCase):
     def test_unquoted_dollar_is_refused_without_echoing_the_value(self):
         self.profile('work', proxy='socks5://u:pa$sword99@203.0.113.1:1080')
         (self.profiles / 'work.env').write_text(
-            'AGENT=claude\nPROJECTS_DIR=~/dev\nSOCKS5_PROXY=socks5://u:pa$sword99@203.0.113.1:1080\n')
+            'AGENT=claude\nSOCKS5_PROXY=socks5://u:pa$sword99@203.0.113.1:1080\n')
         result, calls = self.run_box('work')
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('SOCKS5_PROXY', result.stderr)
@@ -504,6 +638,138 @@ class Launcher(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn('BLOCKED_DOMAINS', result.stderr)
                 self.assertIsNone(self.final_run(calls))
+
+    def test_shell_runs_bash_with_args_and_supports_picker(self):
+        self.profile('work', agent='agy')
+        result, calls = self.run_box('--shell', 'work', '-c', 'gh auth status')
+        self.assertEqual(result.returncode, 37, result.stderr)
+        run_argv = self.final_run(calls)['argv']
+        self.assertEqual(run_argv[-4:], ['agent', 'bash', '-c', 'gh auth status'])
+        # Without profile in non-TTY: lists profiles and fails with hint.
+        no_tty, calls = self.run_box('--shell')
+        self.assertNotEqual(no_tty.returncode, 0)
+        self.assertIn('work', no_tty.stdout)
+        self.assertIsNone(self.final_run(calls))
+        # Without profile in TTY: opens picker and launches bash for selected profile.
+        self.profile('other', agent='claude', proxy='socks5://u:p@203.0.113.2:1080')
+        _, code, calls = self.pick([b'\x1b[B', b'\r'], until=b'work', args=('--shell',))
+        self.assertEqual(code, 37)
+        run = self.final_run(calls)
+        self.assertIn('ai-box-work', run['argv'])
+        self.assertEqual(run['argv'][-2:], ['agent', 'bash'])
+
+    def test_leading_modifier_flags_accept_any_order_and_reject_invalid_combos(self):
+        self.profile('work')
+        for flags in (('--verbose', '--build'), ('--build', '--verbose')):
+            with self.subTest(flags=flags):
+                result, calls = self.run_box(*flags, 'work', FAKE_DOCKER_CHATTER='1')
+                self.assertEqual(result.returncode, 37, result.stderr)
+                self.assertEqual(len([c for c in calls if 'build' in c['argv']]), 1)
+                self.assertIn('ordinary Docker output', result.stdout + result.stderr)
+        result, calls = self.run_box('--shell', '--verbose', '--build', 'work', '-lc', 'true')
+        self.assertEqual(result.returncode, 37, result.stderr)
+        self.assertEqual(len([c for c in calls if 'build' in c['argv']]), 1)
+        self.assertEqual(self.final_run(calls)['argv'][-4:], ['agent', 'bash', '-lc', 'true'])
+        for bad in (('--shell', '--down', 'work'), ('--build', '--check', 'work'), ('--verbose',)):
+            with self.subTest(bad=bad):
+                res, calls = self.run_box(*bad)
+                self.assertNotEqual(res.returncode, 0)
+                self.assertEqual(calls, [])
+
+    def read_tmux_calls(self):
+        path = self.tmp / 'calls.tmux'
+        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+    def run_pty(self, args, cwd=None, **extra):
+        self.calls.unlink(missing_ok=True)
+        (self.tmp / 'calls.tmux').unlink(missing_ok=True)
+        pid, fd = pty.fork()
+        if pid == 0:
+            os.chdir(cwd or self.cwd)
+            os.execve(str(self.link), [str(self.link), *args], self.env(**extra))
+        screen = bytearray()
+        deadline = time.time() + 15
+        code = None
+        while time.time() < deadline:
+            if select.select([fd], [], [], 0.1)[0]:
+                try:
+                    data = os.read(fd, 65536)
+                except OSError:
+                    data = b''
+                if data:
+                    screen.extend(data)
+            done, status = os.waitpid(pid, os.WNOHANG)
+            if done:
+                code = os.waitstatus_to_exitcode(status)
+                break
+        os.close(fd)
+        return code, screen.decode(errors='replace'), self.read_calls()
+
+    def test_tmux_window_title_renames_and_restores_for_agent_and_shell(self):
+        self.profile('work')
+        code, _, _ = self.run_pty(['work'], TMUX='/tmp/tmux,1,0', TMUX_PANE='%3', FAKE_TMUX_STATE='1\tbash')
+        self.assertEqual(code, 37)
+        self.assertEqual(self.read_tmux_calls(), [
+            ['display-message', '-p', '-t', '%3', '#{automatic-rename}\t#{window_name}'],
+            ['rename-window', '-t', '%3', '--', 'work'],
+            ['rename-window', '-t', '%3', '--', 'bash'],
+            ['set-window-option', '-t', '%3', 'automatic-rename', 'on'],
+        ])
+        code, _, _ = self.run_pty(['--shell', 'work'], TMUX='/tmp/tmux,1,0', TMUX_PANE='%3',
+                                  FAKE_TMUX_STATE='0\tcustom')
+        self.assertEqual(code, 37)
+        self.assertEqual(self.read_tmux_calls(), [
+            ['display-message', '-p', '-t', '%3', '#{automatic-rename}\t#{window_name}'],
+            ['rename-window', '-t', '%3', '--', 'work (sh)'],
+            ['rename-window', '-t', '%3', '--', 'custom'],
+            ['set-window-option', '-t', '%3', 'automatic-rename', 'off'],
+        ])
+
+    def test_tmux_window_title_restores_on_sigterm(self):
+        self.profile('work')
+        self.calls.unlink(missing_ok=True)
+        (self.tmp / 'calls.tmux').unlink(missing_ok=True)
+        pid, fd = pty.fork()
+        if pid == 0:
+            os.chdir(self.cwd)
+            os.execve(str(self.link), [str(self.link), 'work'],
+                      self.env(TMUX='/tmp/tmux,1,0', TMUX_PANE='%7', FAKE_TMUX_STATE='1\tzsh', FAKE_RUN_DELAY='5'))
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            if any(c[:1] == ['rename-window'] for c in self.read_tmux_calls()):
+                break
+            if select.select([fd], [], [], 0.05)[0]:
+                try:
+                    os.read(fd, 65536)
+                except OSError:
+                    break
+        else:
+            os.kill(pid, 9)
+            os.waitpid(pid, 0)
+            os.close(fd)
+            self.fail('tmux rename-window was not called')
+        os.kill(pid, 15)  # SIGTERM
+        _, status = os.waitpid(pid, 0)
+        os.close(fd)
+        self.assertNotEqual(os.waitstatus_to_exitcode(status), 0)
+        tmux_calls = self.read_tmux_calls()
+        self.assertEqual(tmux_calls[-2:], [
+            ['rename-window', '-t', '%7', '--', 'zsh'],
+            ['set-window-option', '-t', '%7', 'automatic-rename', 'on'],
+        ])
+
+    def test_tmux_is_untouched_outside_interactive_sessions(self):
+        self.profile('work')
+        tmux_env = {'TMUX': '/tmp/tmux,1,0', 'TMUX_PANE': '%3'}
+        self.assertEqual(self.run_box('work', **tmux_env)[0].returncode, 37)
+        self.assertEqual(self.read_tmux_calls(), [])
+        for cmd in (('--check', 'work'), ('--down', 'work'), ('--ports',), ('--default', 'claude', 'work')):
+            self.run_box(*cmd, **tmux_env)
+            self.assertEqual(self.read_tmux_calls(), [], cmd)
+        # Outside tmux, TTY launch makes no tmux calls and still succeeds.
+        code, _, _ = self.run_pty(['work'])
+        self.assertEqual(code, 37)
+        self.assertEqual(self.read_tmux_calls(), [])
 
     def test_agy_profile_starts_antigravity(self):
         self.profile('gem', agent='agy')
@@ -603,6 +869,81 @@ class Launcher(unittest.TestCase):
         self.assertIn('Antigravity', result.stderr)
         self.assertIsNone(self.final_run(calls))
 
+    # --- default profiles and Orca wrappers ---------------------------------
+    def run_wrapper(self, name, *args, **extra):
+        self.calls.unlink(missing_ok=True)
+        link = self.tmp / f'link-{name}'
+        link.unlink(missing_ok=True)
+        link.symlink_to(ROOT / name)
+        result = subprocess.run([str(link), *args], cwd=self.cwd, env=self.env(**extra),
+                                capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=60)
+        return result, self.read_calls()
+
+    def test_default_profile_per_agent_and_validation(self):
+        self.profile('work', agent='claude')
+        self.profile('agy1', agent='agy', proxy='socks5://u:p@203.0.113.2:1080')
+        r1, calls1 = self.run_box('--default', 'claude', 'work')
+        self.assertEqual(r1.returncode, 0, r1.stderr)
+        self.assertEqual(calls1, [])
+        r2, calls2 = self.run_box('--default', 'agy', 'agy1')
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        self.assertEqual(calls2, [])
+        defaults_file = self.state / 'ai-box' / 'defaults.json'
+        self.assertEqual(stat.S_IMODE(defaults_file.stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(defaults_file.parent.stat().st_mode), 0o700)
+        self.assertEqual(json.loads(defaults_file.read_text()), {'claude': 'work', 'agy': 'agy1'})
+        # Validation failures: unknown agent, missing profile, mismatched agent.
+        for bad_args in (('gemini', 'work'), ('claude', 'missing'), ('agy', 'work'), ('claude', 'agy1')):
+            with self.subTest(bad_args=bad_args):
+                bad, calls = self.run_box('--default', *bad_args)
+                self.assertNotEqual(bad.returncode, 0)
+                self.assertEqual(calls, [])
+
+    def test_agent_wrappers_launch_default_and_preserve_args(self):
+        self.profile('work', agent='claude')
+        self.profile('agy1', agent='agy', proxy='socks5://u:p@203.0.113.2:1080')
+        self.profile('agy2', agent='agy', proxy='socks5://u:p@203.0.113.3:1080')
+        self.assertEqual(self.run_box('--default', 'claude', 'work')[0].returncode, 0)
+        self.assertEqual(self.run_box('--default', 'agy', 'agy1')[0].returncode, 0)
+
+        r_agy, calls_agy = self.run_wrapper('ai-box-agy', '--dangerously-skip-permissions', '--model', 'neon')
+        self.assertEqual(r_agy.returncode, 37, r_agy.stderr)
+        run_agy = self.final_run(calls_agy)
+        self.assertIn('ai-box-agy1', run_agy['argv'])
+        self.assertEqual(run_agy['argv'][-4:], ['agy', '--dangerously-skip-permissions', '--model', 'neon'])
+
+        r_cl, calls_cl = self.run_wrapper('ai-box-claude', '--version')
+        self.assertEqual(r_cl.returncode, 37, r_cl.stderr)
+        run_cl = self.final_run(calls_cl)
+        self.assertIn('ai-box-work', run_cl['argv'])
+        self.assertEqual(run_cl['argv'][-2:], ['claude', '--version'])
+
+        # Explicit `ai-box PROFILE` stays independent of defaults.
+        r_explicit, calls_exp = self.run_box('agy2', '--help')
+        self.assertEqual(r_explicit.returncode, 37, r_explicit.stderr)
+        self.assertIn('ai-box-agy2', self.final_run(calls_exp)['argv'])
+
+    def test_agent_wrappers_fail_clearly_when_default_missing_or_stale(self):
+        result, calls = self.run_wrapper('ai-box-agy', '--version')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('ai-box --default', result.stderr)
+        self.assertEqual(calls, [])
+
+        self.profile('agy1', agent='agy')
+        self.assertEqual(self.run_box('--default', 'agy', 'agy1')[0].returncode, 0)
+        # Deleting the profile or changing its AGENT invalidates the default cleanly.
+        (self.profiles / 'agy1.env').unlink()
+        result, calls = self.run_wrapper('ai-box-agy')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('ai-box --default', result.stderr)
+        self.assertEqual(calls, [])
+
+        self.profile('agy1', agent='claude')
+        result, calls = self.run_wrapper('ai-box-agy')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('ai-box --default', result.stderr)
+        self.assertEqual(calls, [])
+
     # --- proxy name resolution through the public entry ---------------------
     def test_proxy_name_resolution(self):
         doh = '{"Answer":[{"type":5,"data":"alias.example"},{"type":1,"data":"203.0.113.9"},{"type":1,"data":"203.0.113.5"}]}'
@@ -663,13 +1004,13 @@ class Launcher(unittest.TestCase):
         self.assertEqual(calls, [])
 
     # --- interactive selection ----------------------------------------------
-    def pick(self, keys, until=b'gamma'):
+    def pick(self, keys, until=b'gamma', args=()):
         """Drive the selector under a pseudo-terminal; return (screen, exit code, calls)."""
         self.calls.unlink(missing_ok=True)
         pid, fd = pty.fork()
         if pid == 0:
             os.chdir(self.cwd)
-            os.execve(str(self.link), [str(self.link)], self.env())
+            os.execve(str(self.link), [str(self.link), *args], self.env())
         screen = b''
 
         def read(until=None, wait=5):
@@ -696,7 +1037,18 @@ class Launcher(unittest.TestCase):
             else:
                 time.sleep(0.15)
         read(wait=3)
-        _, status = os.waitpid(pid, 0)
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            done, status = os.waitpid(pid, os.WNOHANG)
+            if done:
+                break
+            time.sleep(0.05)
+        else:
+            os.kill(pid, 9)
+            os.waitpid(pid, 0)
+            os.close(fd)
+            self.fail('selector process did not exit')
+        os.close(fd)
         calls = ([json.loads(line) for line in self.calls.read_text().splitlines()]
                  if self.calls.exists() else [])
         return initial, os.waitstatus_to_exitcode(status), calls
@@ -708,16 +1060,48 @@ class Launcher(unittest.TestCase):
 
     def test_selector_screen(self):
         self.selector_profiles()
+        self.profile('very-long-profile-name', agent='agy', proxy='socks5://u:p@203.0.113.4:1080')
+        self.assertEqual(self.run_box('--default', 'claude', 'alpha')[0].returncode, 0)
+        self.assertEqual(self.run_box('--default', 'agy', 'beta')[0].returncode, 0)
         screen, code, calls = self.pick([b'q'])
         text = screen.decode()
         self.assertLess(text.index('alpha'), text.index('beta'))
         self.assertLess(text.index('beta'), text.index('gamma'))
         self.assertIn('agy', text)
         self.assertIn('NL', text)
-        # The first profile is highlighted, and q starts nothing.
-        self.assertRegex(text, r'\x1b\[7m[^\n]*alpha')
-        self.assertNotRegex(text, r'\x1b\[7m[^\n]*beta')
+        self.assertNotIn('\x1b[7m', text)
+        rows = [line for line in text.split('\r\n') if any(n in line for n in ('alpha', 'beta', 'gamma', 'very-long-profile-name'))]
+        self.assertEqual(len(rows), 4, rows)
+        clean_rows = []
+        for row in rows:
+            plain = re.sub(r'\x1b\[[0-9;]*[A-Za-z]', '', row).lstrip('\r')
+            self.assertFalse(plain.startswith('>'), plain)
+            clean_rows.append(plain)
+        # Uniform width across all rows.
+        self.assertEqual(len({len(r) for r in clean_rows}), 1, clean_rows)
+        # The first profile is highlighted with blue background + bright white text, and [default] markers appear.
+        self.assertRegex(rows[0], r'\x1b\[44;97m[^\n]*alpha[^\n]*\[default\][^\n]*\x1b\[0m')
+        self.assertIn('[default]', rows[1])
+        self.assertNotIn('[default]', rows[2])
+        self.assertNotIn('\x1b[44;97m', rows[1])
         self.assertIsNone(self.final_run(calls))
+
+    def test_selector_shell_and_default_hotkeys(self):
+        self.selector_profiles()
+        _, code, calls = self.pick([b'j', b's'])
+        self.assertEqual(code, 37)
+        run = self.final_run(calls)
+        self.assertIn('ai-box-beta', run['argv'])
+        self.assertEqual(run['argv'][-2:], ['agent', 'bash'])
+
+        _, code, calls = self.pick([b'j', b'd'])
+        self.assertEqual(code, 0)
+        self.assertEqual(calls, [])
+        defaults = json.loads((self.state / 'ai-box' / 'defaults.json').read_text())
+        self.assertEqual(defaults.get('agy'), 'beta')
+        # Non-TTY listing also shows [default].
+        listed, _ = self.run_box()
+        self.assertIn('[default]', listed.stdout)
 
     def test_selector_accepts_one_profile(self):
         self.profile('only', agent='agy', EXPECTED_EXIT_COUNTRY='TR')

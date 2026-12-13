@@ -2,9 +2,22 @@
 # Run explicitly in the working image, without network or host credentials.
 set -euo pipefail
 test "$(id -u)" -ne 0
-for command in rg fd tree ast-grep ctags jq yq htmlq pup pandoc sqlite3 curl http wget lynx w3m nc socat dig git gh gcc g++ make pip3 uv node npm bwrap tmux expect shellcheck pdftotext tesseract ffmpeg convert ansible vim nvim ssh scp sftp rsync openssl ip ps killall file less unzip zip xz zstd python3 pkg-config pnpm gitleaks java javac yt-dlp psql go gofmt docker orca ping rtk; do
+test "$(id -un)" = agent
+test "$HOME" = /home/agent
+test ! -e /home/claude && test ! -L /home/claude
+for command in rg fd tree ast-grep ctags jq yq htmlq pup pandoc sqlite3 curl http wget lynx w3m nc socat dig git gh gcc g++ make pip3 uv node npm bwrap tmux expect shellcheck pdftotext ffmpeg convert ansible vim nvim ssh scp sftp rsync openssl ip ps killall file less unzip zip xz zstd python3 pkg-config pnpm gitleaks yt-dlp psql go gofmt docker orca ping rtk mise; do
     command -v "$command" >/dev/null || { echo "FAIL: missing $command"; exit 1; }
 done
+for removed in tesseract java javac; do
+    if command -v "$removed" >/dev/null 2>&1; then
+        echo "FAIL: unexpected removed command $removed"
+        exit 1
+    fi
+done
+if dpkg-query -W -f='${Status}\n' locales-all 2>/dev/null | grep -q 'install ok installed'; then
+    echo "FAIL: locales-all must not be installed"
+    exit 1
+fi
 docker compose version
 version=$(claude --version)
 [[ "$version" == *2.1.337* ]]
@@ -13,13 +26,11 @@ test -x /opt/claude/.local/bin/claude.orig
 test "$(locale charmap)" = UTF-8
 scratch=$(mktemp -d)
 trap 'rm -rf -- "$scratch"' EXIT
-cat > "$scratch/Check.java" <<'JAVA'
-public class Check {
-    public static void main(String[] args) { System.out.println("java-ok"); }
-}
-JAVA
-javac -d "$scratch" "$scratch/Check.java"
-test "$(java -cp "$scratch" Check)" = java-ok
+# Custom non-default BOX_LOCALE is generated on demand via LOCPATH as non-root.
+mkdir -p "$scratch/loc_home"
+loc_out=$(HOME="$scratch/loc_home" LANG=nl_NL.UTF-8 LC_ALL=nl_NL.UTF-8 /usr/local/bin/agent-entrypoint python3 -c \
+    'import locale, os; locale.setlocale(locale.LC_ALL, ""); print(os.environ.get("LOCPATH", ""), locale.getlocale())')
+[[ "$loc_out" == *"/.cache/ai-box/locale"* && "$loc_out" == *"nl_NL"* ]]
 cat > "$scratch/main.go" <<'GO'
 package main
 import "fmt"
@@ -27,6 +38,13 @@ func main(){fmt.Println("go-ok")}
 GO
 gofmt -w "$scratch/main.go"
 test "$(go run "$scratch/main.go")" = go-ok
+# Verify tool binaries run cleanly.
+ffmpeg -version >/dev/null
+mise --version >/dev/null
+yq --version >/dev/null
+htmlq --version >/dev/null
+gitleaks version >/dev/null
+pup --version >/dev/null
 # Antigravity CLI: pinned release outside the home volume, no self-update, file token storage.
 agy_path=$(command -v agy)
 [[ "$(readlink -f "$agy_path")" == /opt/agy/* ]]
@@ -38,4 +56,4 @@ test -z "$(find /opt/agy -writable -type f 2>/dev/null)"
 [[ "$(readlink -f "$(command -v rtk)")" == /usr/local/bin/rtk ]]
 [[ "$(rtk --version)" == "rtk ${EXPECTED_RTK_VERSION:-1.3.0}" ]]
 test "$RTK_TELEMETRY_DISABLED" = 1
-printf 'PASS: required commands, standard ClawGod/native Claude, pinned Antigravity CLI and RTK outside home, UTF-8, nonroot Java/Go\n'
+printf 'PASS: agent user/home, required commands, removed packages absent, ClawGod/native Claude, pinned Antigravity CLI and RTK outside home, UTF-8, nonroot Go\n'

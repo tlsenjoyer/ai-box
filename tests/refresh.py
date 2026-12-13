@@ -71,7 +71,7 @@ def test(directory):
     new = proxy('new', relay, 'mihomo', '-f')
     profiles = directory / 'config' / 'ai-box' / 'profiles'
     profiles.mkdir(parents=True)
-    (profiles / 'work.env').write_text(f'AGENT=claude\nPROJECTS_DIR={directory}\nCOMPOSE_PROJECT={network}\n'
+    (profiles / 'work.env').write_text(f'AGENT=claude\nMOUNTS=\nCOMPOSE_PROJECT={network}\n'
                                        f'SOCKS5_PROXY=socks5://test:test@{exit_ip}:1080\n')
     with http.server.HTTPServer(('127.0.0.1', 0), Handler) as server:
         threading.Thread(target=server.serve_forever, daemon=True).start()

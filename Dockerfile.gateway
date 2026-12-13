@@ -1,13 +1,21 @@
-FROM golang:1.26.3-bookworm AS build
-ARG MIHOMO_VERSION=v1.19.35
-RUN git clone --depth 1 --branch ${MIHOMO_VERSION} https://github.com/MetaCubeX/mihomo.git /src/mihomo \
-    && cd /src/mihomo && GOBIN=/out CGO_ENABLED=0 go install -tags with_gvisor .
 FROM debian:bookworm-slim
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    nftables iproute2 unbound dnsutils curl ca-certificates locales locales-all tzdata python3 util-linux tcpdump procps \
-    && rm -rf /var/lib/apt/lists/* && localedef -i en_US -f UTF-8 en_US.UTF-8
-COPY --from=build /out/mihomo /usr/local/bin/mihomo
-COPY entrypoint.sh gateway-config.py country-guard.py portfwd.py mihomo-run.py /usr/local/bin/
+RUN rm -f /etc/apt/apt.conf.d/docker-clean
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,target=/var/lib/apt,sharing=locked \
+    apt-get update && apt-get install -y --no-install-recommends \
+    nftables iproute2 unbound dnsutils curl ca-certificates locales tzdata python3 util-linux tcpdump procps gzip \
+    && localedef -i en_US -f UTF-8 en_US.UTF-8
+ARG MIHOMO_VERSION=v1.19.35
+ARG MIHOMO_URL=https://github.com/MetaCubeX/mihomo/releases/download/v1.19.35/mihomo-linux-amd64-compatible-v1.19.35.gz
+ARG MIHOMO_SHA256=798912cbd19709af3851cfa774870c60750f6475d78dbf3379b56c68cd81ed6f
+RUN test "$(uname -m)" = x86_64 \
+    && curl -fsSL --retry 3 -o /tmp/mihomo.gz "$MIHOMO_URL" \
+    && echo "$MIHOMO_SHA256  /tmp/mihomo.gz" | sha256sum -c - \
+    && gunzip -c /tmp/mihomo.gz > /usr/local/bin/mihomo \
+    && chmod 755 /usr/local/bin/mihomo \
+    && rm -f /tmp/mihomo.gz \
+    && mihomo -v | grep -Fq "$MIHOMO_VERSION"
+COPY ensure-locale.sh entrypoint.sh gateway-config.py country-guard.py portfwd.py mihomo-run.py /usr/local/bin/
 COPY unbound.conf /etc/unbound/gateway.conf
 ENV LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8
 ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]

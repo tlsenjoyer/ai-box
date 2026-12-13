@@ -1,67 +1,91 @@
-FROM golang:1.26.3-bookworm AS tools
-RUN GOBIN=/out go install github.com/mikefarah/yq/v4@v4.45.1 \
-    && GOBIN=/out go install github.com/ericchiang/pup@v0.4.0 \
-    && GOBIN=/out go install github.com/zricethezav/gitleaks/v8@v8.24.2
-FROM rust:1-bookworm AS htmlq
-RUN cargo install htmlq --locked --version 0.4.0
+FROM golang:1.26.3-bookworm AS golang
 FROM docker:29-cli AS dockercli
 FROM ghcr.io/jdx/mise:2026.10.4 AS mise
 FROM ghcr.io/astral-sh/uv:0.13.13 AS uv
 FROM node:22-bookworm-slim
-ARG HOST_UID=1000
-ARG HOST_GID=1000
-ARG CLAUDE_VERSION=2.1.337
-# Antigravity CLI. The official installer (antigravity.google/cli/install.sh) always takes the newest release and
-# has no version switch, so the same release archive it would download is pinned here by URL and SHA-512.
-# To update: take `version`, `url` and `sha512` from
-# https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_amd64.json
-ARG AGY_VERSION=1.5.28
-ARG AGY_URL=https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.28-5974023193100288/linux-x64/cli_linux_x64.tar.gz
-ARG AGY_SHA512=011437903a2f6ecd91e7ad84730a8601429ae143efdbd3ffe1878147674bd5d083a692d6af5324dd85bb81806d7e78deacf0b97b2cb24e5a75711699597ebc11
-# RTK (Rust Token Killer). Pinned by version, URL and SHA-256 from
-# https://api.github.com/repos/rtk-ai/rtk/releases/latest
-ARG RTK_VERSION=1.3.0
-ARG RTK_URL=https://github.com/rtk-ai/rtk/releases/download/v1.3.0/rtk-x86_64-unknown-linux-musl.tar.gz
-ARG RTK_SHA256=cdef84131115926a1a9c42aa4ec24cdadfac430d757f90424d3c07876aa83163
-RUN apt-get update && apt-get install -y --no-install-recommends git curl ripgrep fd-find python3 ca-certificates dnsutils locales locales-all tzdata \
+RUN rm -f /etc/apt/apt.conf.d/docker-clean
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,target=/var/lib/apt,sharing=locked \
+    apt-get update && apt-get install -y --no-install-recommends git curl ripgrep fd-find python3 ca-certificates dnsutils locales tzdata \
     tree universal-ctags jq pandoc sqlite3 httpie wget lynx w3m netcat-openbsd socat \
     gh build-essential python3-pip bubblewrap tmux expect shellcheck poppler-utils \
-    tesseract-ocr ffmpeg imagemagick ansible vim neovim openssh-client rsync openssl \
+    ffmpeg imagemagick ansible vim neovim openssh-client rsync openssl \
     iproute2 procps psmisc file less unzip zip xz-utils zstd python3-venv python3-dev \
     pkg-config yt-dlp postgresql-client iputils-ping \
-    && rm -rf /var/lib/apt/lists/* \
     && localedef -i en_US -f UTF-8 en_US.UTF-8 \
     && ln -s /usr/bin/fdfind /usr/local/bin/fd \
-    && ln -sf /usr/bin/true /usr/local/bin/xdg-open \
-    && ln -sf /usr/bin/true /usr/bin/xdg-open
-COPY --from=tools /out/ /usr/local/bin/
-COPY --from=tools /usr/local/go/ /usr/local/go/
-COPY --from=htmlq /usr/local/cargo/bin/htmlq /usr/local/bin/htmlq
+    && ln -sf /usr/bin/true /usr/local/bin/xdg-open
+COPY --from=golang /usr/local/go/ /usr/local/go/
 COPY --from=dockercli /usr/local/bin/docker /usr/local/bin/docker
 COPY --from=dockercli /usr/local/libexec/docker/cli-plugins/ /usr/local/libexec/docker/cli-plugins/
 COPY --from=mise /usr/local/bin/mise /usr/local/bin/mise
 COPY --from=uv /uv /uvx /usr/local/bin/
-RUN npm install -g --no-audit --no-fund @ast-grep/cli pnpm
+ARG YQ_VERSION=4.45.1
+ARG YQ_URL=https://github.com/mikefarah/yq/releases/download/v4.45.1/yq_linux_amd64
+ARG YQ_SHA256=654d2943ca1d3be2024089eb4f270f4070f491a0610481d128509b2834870049
+RUN test "$(uname -m)" = x86_64 \
+    && curl -fsSL --retry 3 -o /tmp/yq "$YQ_URL" \
+    && echo "$YQ_SHA256  /tmp/yq" | sha256sum -c - \
+    && install -m 755 /tmp/yq /usr/local/bin/yq \
+    && rm -f /tmp/yq \
+    && yq --version | grep -Fq "$YQ_VERSION"
+ARG HTMLQ_VERSION=0.4.0
+ARG HTMLQ_URL=https://github.com/mgdm/htmlq/releases/download/v0.4.0/htmlq-x86_64-linux.tar.gz
+ARG HTMLQ_SHA256=4f63c8d9d835aa1f18f472da2eb5fc88295ede6aebcc7949fd428403707fc74a
+RUN test "$(uname -m)" = x86_64 \
+    && curl -fsSL --retry 3 -o /tmp/htmlq.tar.gz "$HTMLQ_URL" \
+    && echo "$HTMLQ_SHA256  /tmp/htmlq.tar.gz" | sha256sum -c - \
+    && tar -xzf /tmp/htmlq.tar.gz -C /tmp htmlq \
+    && install -m 755 /tmp/htmlq /usr/local/bin/htmlq \
+    && rm -f /tmp/htmlq.tar.gz /tmp/htmlq \
+    && htmlq --version | grep -Fq "$HTMLQ_VERSION"
+ARG GITLEAKS_VERSION=8.24.2
+ARG GITLEAKS_URL=https://github.com/gitleaks/gitleaks/releases/download/v8.24.2/gitleaks_8.24.2_linux_x64.tar.gz
+ARG GITLEAKS_SHA256=fa0500f6b7e41d28791ebc680f5dd9899cd42b58629218a5f041efa899151a8e
+RUN test "$(uname -m)" = x86_64 \
+    && curl -fsSL --retry 3 -o /tmp/gitleaks.tar.gz "$GITLEAKS_URL" \
+    && echo "$GITLEAKS_SHA256  /tmp/gitleaks.tar.gz" | sha256sum -c - \
+    && tar -xzf /tmp/gitleaks.tar.gz -C /tmp gitleaks \
+    && install -m 755 /tmp/gitleaks /usr/local/bin/gitleaks \
+    && rm -f /tmp/gitleaks.tar.gz /tmp/gitleaks \
+    && gitleaks version | grep -Fq "$GITLEAKS_VERSION"
+ARG PUP_VERSION=0.4.0
+ARG PUP_URL=https://github.com/ericchiang/pup/releases/download/v0.4.0/pup_v0.4.0_linux_amd64.zip
+ARG PUP_SHA256=ec3d29e9fb375b87ac492c8b546ad6be84b0c0b49dab7ff4c6b582eac71ba01c
+RUN test "$(uname -m)" = x86_64 \
+    && curl -fsSL --retry 3 -o /tmp/pup.zip "$PUP_URL" \
+    && echo "$PUP_SHA256  /tmp/pup.zip" | sha256sum -c - \
+    && unzip -q -o /tmp/pup.zip pup -d /tmp \
+    && install -m 755 /tmp/pup /usr/local/bin/pup \
+    && rm -f /tmp/pup.zip /tmp/pup \
+    && pup --version | grep -Fq "$PUP_VERSION"
+RUN --mount=type=cache,target=/root/.npm \
+    npm install -g --no-audit --no-fund @ast-grep/cli pnpm
+ARG HOST_UID=1000
+ARG HOST_GID=1000
 RUN test "$HOST_UID" -gt 0 && test "$HOST_UID" -ne 65532 && test "$HOST_GID" -gt 0 \
     && userdel -r node \
-    && (getent group "$HOST_GID" || groupadd -g "$HOST_GID" claude) \
-    && useradd -m -d /home/claude -u "$HOST_UID" -g "$HOST_GID" -s /bin/bash claude \
-    && mkdir -p /opt/claude /opt/mise /home/claude/.claude \
-    && chown -R "$HOST_UID:$HOST_GID" /opt/claude /opt/mise /home/claude
-RUN mkdir -p /etc/mise && printf '[tools]\njava = "temurin-21"\n' > /etc/mise/config.toml
-USER claude
-ENV MISE_DATA_DIR=/opt/mise
-RUN mise install java@temurin-21
-ENV HOME=/home/claude PATH=/home/claude/.local/bin:/opt/mise/shims:/usr/local/go/bin:$PATH
+    && (getent group "$HOST_GID" || groupadd -g "$HOST_GID" agent) \
+    && useradd -m -d /home/agent -u "$HOST_UID" -g "$HOST_GID" -s /bin/bash agent \
+    && mkdir -p /opt/claude /opt/mise /home/agent/.claude /workspace \
+    && chown -R "$HOST_UID:$HOST_GID" /opt/claude /opt/mise /home/agent /workspace
+ENV MISE_DATA_DIR=/opt/mise HOME=/home/agent PATH=/opt/claude/.local/bin:/home/agent/.local/bin:/opt/mise/shims:/usr/local/go/bin:$PATH LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 BROWSER=/usr/bin/true
+USER agent
+ARG CLAUDE_VERSION=2.1.337
 RUN export HOME=/opt/claude PATH=/opt/claude/.local/bin:$PATH \
     && curl -fsSL https://github.com/0Chencc/clawgod/releases/latest/download/install.sh -o /tmp/install-clawgod \
     && bash /tmp/install-clawgod --version "${CLAUDE_VERSION}" \
     && rm /tmp/install-clawgod \
     && claude --version
-ENV PATH=/opt/claude/.local/bin:$PATH
-ENV LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 BROWSER=/usr/bin/true
 USER root
+# Antigravity CLI. The official installer (antigravity.google/cli/install.sh) always takes the newest release and
+# has no version switch, so the same release archive it would download is pinned here by URL and SHA-512.
+# To update: take `version`, `url` and `sha512` from
+# https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_amd64.json
 # Installed outside the profile's home volume, so a rebuild really updates it.
+ARG AGY_VERSION=1.5.28
+ARG AGY_URL=https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.28-5974023193100288/linux-x64/cli_linux_x64.tar.gz
+ARG AGY_SHA512=011437903a2f6ecd91e7ad84730a8601429ae143efdbd3ffe1878147674bd5d083a692d6af5324dd85bb81806d7e78deacf0b97b2cb24e5a75711699597ebc11
 RUN test "$(uname -m)" = x86_64 \
     && mkdir -p /opt/agy && cd /opt/agy \
     && curl -fsSL --retry 3 -o /tmp/agy.tar.gz "$AGY_URL" \
@@ -73,6 +97,11 @@ RUN test "$(uname -m)" = x86_64 \
 # No self-update (updates happen by rebuilding) and the login token goes to a file in the profile's home volume
 # instead of a keyring that does not exist here.
 ENV AGY_CLI_DISABLE_AUTO_UPDATE=true AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1
+# RTK (Rust Token Killer). Pinned by version, URL and SHA-256 from
+# https://api.github.com/repos/rtk-ai/rtk/releases/latest
+ARG RTK_VERSION=1.3.0
+ARG RTK_URL=https://github.com/rtk-ai/rtk/releases/download/v1.3.0/rtk-x86_64-unknown-linux-musl.tar.gz
+ARG RTK_SHA256=cdef84131115926a1a9c42aa4ec24cdadfac430d757f90424d3c07876aa83163
 RUN test "$(uname -m)" = x86_64 \
     && curl -fsSL --retry 3 -o /tmp/rtk.tar.gz "$RTK_URL" \
     && echo "$RTK_SHA256  /tmp/rtk.tar.gz" | sha256sum -c - \
@@ -81,13 +110,14 @@ RUN test "$(uname -m)" = x86_64 \
     && rm -f /tmp/rtk.tar.gz /tmp/rtk \
     && test "$(rtk --version)" = "rtk $RTK_VERSION"
 ENV RTK_TELEMETRY_DISABLED=1
+RUN printf 'Host *\n    ProxyCommand /usr/local/bin/host-connect %%h %%p\n' > /etc/ssh/ssh_config.d/ai-box.conf
 COPY session-import.py /usr/local/lib/ai-box/session-import.py
 COPY host-bridge.py /usr/local/lib/ai-box/host-bridge.py
 RUN chmod +x /usr/local/lib/ai-box/host-bridge.py \
     && for tool in host-connect ping orca; do ln -sf /usr/local/lib/ai-box/host-bridge.py /usr/local/bin/$tool; done
-RUN printf 'Host *\n    ProxyCommand /usr/local/bin/host-connect %%h %%p\n' > /etc/ssh/ssh_config.d/ai-box.conf
-USER claude
-WORKDIR /workspace
+COPY ensure-locale.sh /usr/local/bin/ensure-locale.sh
 COPY agent-entrypoint.sh /usr/local/bin/agent-entrypoint
+USER agent
+WORKDIR /workspace
 ENTRYPOINT ["/usr/local/bin/agent-entrypoint"]
 CMD ["claude"]

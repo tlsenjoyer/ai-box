@@ -76,26 +76,15 @@ services:
       GIT_COMMITTER_EMAIL: ${GIT_COMMITTER_EMAIL:-}
       DISABLE_AUTOUPDATER: '1'
     volumes:
-      - type: bind
-        source: ${WORKSPACE_DIR:?Start using ai-box}
-        target: ${WORKSPACE_DIR:?Start using ai-box}
-      - type: bind
-        source: ${PROJECTS_DIR:?Start using ai-box}
-        target: ${PROJECTS_DIR:?Start using ai-box}
-      - type: bind
-        source: ${HOST_SSH_DIR:?Start using ai-box}
-        target: /home/claude/.ssh
       - ${HOST_BRIDGE_DIR:?Start using ai-box}:/run/ai-box-host:ro
       - /var/run/docker.sock:/var/run/docker.sock
-      - claude-home:/home/claude
+      - agent-home:/home/agent
       - mise-data:/opt/mise
       - ./resolv.conf:/etc/resolv.conf:ro
       - /usr/share/zoneinfo/${TZ:?Start using ai-box}:/etc/localtime:ro
     stdin_open: true
     tty: true
 volumes:
-  # Legacy key names stay so COMPOSE_PROJECT=claude-box in a profile reuses the old
-  # claude-box_claude-home and claude-box_mise-data volumes. Each profile is its own
-  # Compose project, so each gets its own home and mise cache.
-  claude-home:
+  # Each profile is its own Compose project, so each gets its own home and mise cache.
+  agent-home:
   mise-data:

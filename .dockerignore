@@ -3,6 +3,7 @@
 !Dockerfile.gateway
 !entrypoint.sh
 !agent-entrypoint.sh
+!ensure-locale.sh
 !gateway-config.py
 !unbound.conf
 !country-guard.py

@@ -143,11 +143,13 @@ class SubscriptionCLI(unittest.TestCase):
         self.assertEqual(self.run_box('--new', 'work', 'claude').returncode, 0)
         for source in ('first', 'second'):
             self.assertEqual(self.run_box('--import-subscription', source, self.url).returncode, 0)
-        code, screen = self.menu((b'> work', b'p'), (b'second/alpha', b'\x1b[B\r'))
+        code, screen = self.menu((b'work', b'p'), (b'second/alpha', b'\x1b[B\r'))
         self.assertEqual(code, 0, screen)
+        self.assertIn(b'\x1b[44;97m', screen)
+        self.assertNotIn(b'> ', screen)
         self.assertIn(b'first/alpha', screen)
         self.assertIn('second/alpha  [work]', self.run_box('--list-proxies').stdout)
-        code, screen = self.menu((b'> work', b'p'), (b'second/alpha', b'jq'))
+        code, screen = self.menu((b'work', b'p'), (b'second/alpha', b'jq'))
         self.assertNotEqual(code, 0)
         self.assertIn('second/alpha  [work]', self.run_box('--list-proxies').stdout)
 
@@ -155,24 +157,24 @@ class SubscriptionCLI(unittest.TestCase):
         self.assertEqual(self.run_box('--new', 'work', 'claude').returncode, 0)
         yaml = Path(self.tmp.name) / 'node.yaml'
         yaml.write_bytes(Handler.body)
-        code, screen = self.menu((b'> work', b'p'), (b'Add manual', b'\r'),
+        code, screen = self.menu((b'work', b'p'), (b'Add manual', b'\r'),
                                  (b'YAML file', os.fsencode(yaml) + b'\r'))
         self.assertEqual(code, 0, screen)
         self.assertIn('manual/alpha', self.run_box('--list-proxies').stdout)
 
     def test_menu_import_refresh_warning_and_replacement(self):
         self.assertEqual(self.run_box('--new', 'work', 'claude').returncode, 0)
-        code, screen = self.menu((b'> work', b'p'), (b'Import subscription', b'j\r'),
+        code, screen = self.menu((b'work', b'p'), (b'Import subscription', b'j\r'),
                                  (b'Subscription name', b'feed\r'),
                                  (b'URL', self.url.encode() + b'\r'))
         self.assertEqual(code, 0, screen)
         self.assertEqual(self.run_box('--set-proxy', 'work', 'feed', 'alpha').returncode, 0)
         Handler.body = Handler.body.replace(b'alpha', b'beta')
-        code, screen = self.menu((b'> work', b'p'), (b'Update subscription', b'k\r'),
-                                 (b'> feed', b'\r'))
+        code, screen = self.menu((b'work', b'p'), (b'Update subscription', b'k\r'),
+                                 (b'Update subscription (Enter updates', b'\r'))
         self.assertEqual(code, 0, screen)
         self.assertIn(b'warning: profile work uses removed node alpha', screen)
-        code, screen = self.menu((b'> work', b'p'), (b'feed/beta', b'\r'))
+        code, screen = self.menu((b'work', b'p'), (b'feed/beta', b'\r'))
         self.assertEqual(code, 0, screen)
         self.assertIn(b'feed/alpha (missing)', screen)
         self.assertIn('feed/beta  [work]', self.run_box('--list-proxies').stdout)

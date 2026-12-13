@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """ai-box: start one profile (one account of one agent) in its isolated environment."""
+import contextlib
 import json
 import hashlib
 import importlib.util
@@ -29,8 +30,10 @@ USAGE = '''usage:
   ai-box --check PROFILE       diagnose the configured route without starting the agent
   ai-box --verbose PROFILE     show launch details
   ai-box --build PROFILE       rebuild images before starting the profile
+  ai-box --shell [PROFILE] [ARGS...]   open bash inside the profile container
   ai-box PROFILE --import-sessions [ARGS...]   (Claude Code profiles only)
   ai-box --new PROFILE AGENT   create a profile from the template (AGENT: claude or agy)
+  ai-box --default AGENT PROFILE       set the default profile for AGENT (claude or agy)
   ai-box --import-subscription NAME URL   import or replace a Mihomo subscription
   ai-box --update-subscription NAME       refresh a saved subscription
   ai-box --add-proxy MIHOMO_YAML         add manual node(s) from a YAML file
@@ -46,22 +49,49 @@ def die(message):
     raise SystemExit(1)
 
 
-def expand_path(raw, what):
-    """Expand a leading ~/ and require an absolute path."""
-    if raw == '~' or raw.startswith('~/'):
-        raw = str(Path.home()) + raw[1:]
-    if not os.path.isabs(raw):
-        die(f'{what} must be an absolute path or start with ~/')
-    return raw
-
-
-def check_not_home(path, what):
-    # Keep native paths for resumed sessions and Docker daemon bind mounts.
-    if Path.home().resolve().is_relative_to(Path(path).resolve()):
-        die(f'refusing to mount the home directory or its parent as {what}')
+@contextlib.contextmanager
+def tmux_window_title(title, enabled):
+    """Temporarily set the tmux window name and restore its name and automatic-rename on exit."""
+    pane = os.environ.get('TMUX_PANE') if enabled and os.environ.get('TMUX') else ''
+    if not pane:
+        yield
+        return
+    try:
+        state = subprocess.run(['tmux', 'display-message', '-p', '-t', pane, '#{automatic-rename}\t#{window_name}'],
+                               capture_output=True, text=True)
+    except OSError:
+        yield
+        return
+    if state.returncode != 0 or '\t' not in state.stdout:
+        yield
+        return
+    saved_auto, saved_name = state.stdout.rstrip('\r\n').split('\t', 1)
+    try:
+        subprocess.run(['tmux', 'rename-window', '-t', pane, '--', title], capture_output=True)
+    except OSError:
+        yield
+        return
+    try:
+        yield
+    finally:
+        mode = 'on' if saved_auto in ('1', 'on') else 'off'
+        try:
+            subprocess.run(['tmux', 'rename-window', '-t', pane, '--', saved_name], capture_output=True)
+            subprocess.run(['tmux', 'set-window-option', '-t', pane, 'automatic-rename', mode], capture_output=True)
+        except OSError:
+            pass
 
 
 # --- profile creation ---------------------------------------------------------
+def set_default_command(agent, name):
+    try:
+        profiles.set_default(agent, name)
+    except (OSError, ValueError) as error:
+        die(str(error))
+    print(f'default profile for {agent}: {name}')
+    return 0
+
+
 def new_profile(name, agent):
     if not profiles.NAME_RE.match(name):
         die('profile names use latin letters, digits and "-" and cannot start with "-"')
@@ -93,9 +123,13 @@ def rows():
             for name, values in profiles.load_all().items()]
 
 
-def format_rows(entries):
+def format_rows(entries, defaults=None):
     width = max(len(name) for name, _, _ in entries)
-    return [f'{name:<{width}}  {agent:<6}  {country}' for name, agent, country in entries]
+    formatted = []
+    for name, agent, country in entries:
+        suffix = '  [default]' if defaults and defaults.get(agent) == name else ''
+        formatted.append(f'{name:<{width}}  {agent:<6}  {country}{suffix}')
+    return formatted
 
 
 EOF_KEY = 'eof'
@@ -128,7 +162,7 @@ def read_key(fd):
     return {b'A': 'up', b'B': 'down'}.get(sequence, b'')  # modified arrows (ESC[1;5A) are ignored
 
 
-def select_item(title, lines, *, profiles_menu=False):
+def select_item(title, lines, *, extra_keys=()):
     import shutil
     import termios
     import tty
@@ -137,7 +171,14 @@ def select_item(title, lines, *, profiles_menu=False):
     index = top = 0
     out = sys.stdout
     # Keep the whole frame (title + rows) within the terminal, scrolling when the list is taller.
-    visible = min(len(lines), max(1, shutil.get_terminal_size().lines - 3))
+    size = shutil.get_terminal_size()
+    visible = min(len(lines), max(1, size.lines - 3))
+    cols = max(1, size.columns)
+    if cols >= 3:
+        inner = min(max(len(line) for line in lines), cols - 2)
+        padded = [f' {line[:inner]:<{inner}} ' for line in lines]
+    else:
+        padded = [line[:cols].ljust(cols) for line in lines]
 
     def draw(first):
         nonlocal top
@@ -145,8 +186,8 @@ def select_item(title, lines, *, profiles_menu=False):
         if not first:
             out.write(f'\x1b[{visible}A')
         for position in range(top, top + visible):
-            text = f'> {lines[position]}' if position == index else f'  {lines[position]}'
-            out.write('\x1b[2K\r' + (f'\x1b[7m{text}\x1b[0m' if position == index else text) + '\r\n')
+            text = padded[position]
+            out.write('\x1b[2K\r' + (f'\x1b[44;97m{text}\x1b[0m' if position == index else text) + '\r\n')
         out.flush()
 
     try:
@@ -159,9 +200,7 @@ def select_item(title, lines, *, profiles_menu=False):
                 index = (index - 1) % len(lines)
             elif key in ('down', b'\x0e', b'j'):
                 index = (index + 1) % len(lines)
-            elif key in (b'\r', b'\n'):
-                return index, key
-            elif profiles_menu and key == b'p':
+            elif key in (b'\r', b'\n') or key in extra_keys:
                 return index, key
             elif key in (b'\x1b', b'q', b'\x03', EOF_KEY):
                 raise SystemExit(1)
@@ -172,20 +211,30 @@ def select_item(title, lines, *, profiles_menu=False):
         out.flush()
 
 
-def choose():
+def choose(shell=False, force_build=False, verbose=False):
     entries = rows()
     if not entries:
         die('no profiles yet; create one with: ai-box --new NAME claude  (or agy)')
+    formatted = format_rows(entries, profiles.load_defaults())
     if not (sys.stdin.isatty() and sys.stdout.isatty()):
-        print('\n'.join(format_rows(entries)))
-        print('ai-box: not a terminal; start a profile by name: ai-box PROFILE', file=sys.stderr)
+        print('\n'.join(formatted))
+        hint = 'ai-box --shell PROFILE' if shell else 'ai-box PROFILE'
+        print(f'ai-box: not a terminal; start a profile by name: {hint}', file=sys.stderr)
         raise SystemExit(1)
-    index, key = select_item('Select a profile (↑/↓, Ctrl+P/N, j/k; Enter starts, p proxies, Esc/q cancels)',
-                             format_rows(entries), profiles_menu=True)
-    name = entries[index][0]
+    if shell:
+        index, _ = select_item('Select a profile for shell (↑/↓, Ctrl+P/N, j/k; Enter starts bash, Esc/q cancels)',
+                               formatted)
+        return launch(entries[index][0], [], force_build=force_build, verbose=verbose, shell=True)
+    index, key = select_item('Select a profile (↑/↓, Ctrl+P/N, j/k; Enter starts, s shell, p proxies, d default, Esc/q cancels)',
+                             formatted, extra_keys=(b's', b'p', b'd'))
+    name, agent, _ = entries[index]
     if key == b'p':
         return proxy_menu(name)
-    return launch(name, [])
+    if key == b's':
+        return launch(name, [], force_build=force_build, verbose=verbose, shell=True)
+    if key == b'd':
+        return set_default_command(agent, name)
+    return launch(name, [], force_build=force_build, verbose=verbose)
 
 
 # --- launching -------------------------------------------------------------------
@@ -230,21 +279,12 @@ def write_proxy_config(name, node, directory=None):
     """Persist the selected sanitized node for a gateway's read-only bind mount."""
     if directory is None:
         directory = profiles.state_dir() / 'profiles' / name
-        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-        for path in (directory.parent.parent, directory.parent, directory):
-            path.chmod(0o700)
-    descriptor, temporary = tempfile.mkstemp(prefix='.proxy-config-', dir=directory)
-    try:
-        os.fchmod(descriptor, 0o600)
-        with os.fdopen(descriptor, 'w') as stream:
-            json.dump({'proxies': [node] if node else []}, stream, ensure_ascii=False, separators=(',', ':'))
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, directory / 'proxies.json')
-    finally:
-        if os.path.exists(temporary):
-            os.unlink(temporary)
-    return directory / 'proxies.json'
+        parents = 3
+    else:
+        parents = 1
+    return profiles.write_private_json(directory / 'proxies.json',
+                                       {'proxies': [node] if node else []},
+                                       parents=parents, prefix='.proxy-config-')
 
 
 def pin_intermediate_proxy(node):
@@ -432,7 +472,7 @@ def build_key(build):
     return digest.hexdigest()
 
 
-def build_images(env, force, verbose, progress, run, gateway_only):
+def build_images(env, force, verbose, progress, run, gateway_only, tty=False):
     config = run(['config', '--format', 'json'], stdout=subprocess.PIPE, text=True, check=True).stdout
     services = json.loads(config)['services']
     state = profiles.state_dir() / 'build.json'
@@ -462,8 +502,13 @@ def build_images(env, force, verbose, progress, run, gateway_only):
         if verbose:
             progress('Images are current; skipping build')
         return
+    stream_build = verbose or force
     progress('Building images: ' + ', '.join(pending))
-    run(['build', *pending], check=True)
+    if stream_build and tty:
+        sys.stderr.write('\n')
+        sys.stderr.flush()
+    build_args = ['build', *(['--progress=plain'] if stream_build else []), *pending]
+    run(build_args, check=True, stream=stream_build)
     for service in pending:
         name = services[service]['image']
         current[name][1] = image_id(name, required=True)
@@ -495,7 +540,7 @@ def check_profile(name):
     return code
 
 
-def launch(name, rest, force_build=False, verbose=False, diagnostics=None):
+def launch(name, rest, force_build=False, verbose=False, diagnostics=None, shell=False):
     everyone = profiles.load_all()
     profile_file = profiles.profiles_dir() / f'{name}.env'
     if name not in everyone:
@@ -510,6 +555,10 @@ def launch(name, rest, force_build=False, verbose=False, diagnostics=None):
     if removed_git:
         die(f'{", ".join(removed_git)} in {profile_file} was removed: the agent always commits '
             'with the host git identity; delete the setting')
+    removed_mounts = [key for key in ('PROJECTS_DIR', 'HOST_SSH_DIR') if key in values]
+    if removed_mounts:
+        die(f'{", ".join(removed_mounts)} in {profile_file} was removed: configure mounted directories '
+            'with MOUNTS instead')
     dollars = profiles.unquoted_dollar_keys(profile_file.read_text())
     if dollars:
         die(f'{", ".join(dollars)} in {profile_file} contains $ outside single quotes; '
@@ -519,8 +568,6 @@ def launch(name, rest, force_build=False, verbose=False, diagnostics=None):
         die(f'AGENT is not set in {profile_file}')
     if agent not in profiles.AGENTS:
         die(f'AGENT must be one of {", ".join(profiles.AGENTS)} in {profile_file}')
-    if not values.get('PROJECTS_DIR'):
-        die(f'PROJECTS_DIR is not set in {profile_file}')
     source, node = values.get('PROXY_SUBSCRIPTION', ''), values.get('PROXY_NODE', '')
     if bool(source) != bool(node):
         die(f'PROXY_SUBSCRIPTION and PROXY_NODE must both be set in {profile_file}')
@@ -539,15 +586,21 @@ def launch(name, rest, force_build=False, verbose=False, diagnostics=None):
             selected_node = proxies.parse_proxies(yaml.safe_dump({'proxies': [nodes[node]]}))[node]
         except (ValueError, TypeError):
             die(f'intermediate proxy {source}/{node} is invalid; choose a replacement with: ai-box --set-proxy {name} SOURCE NODE')
-    projects_dir = expand_path(values['PROJECTS_DIR'], 'PROJECTS_DIR')
+    interactive = sys.stdin.isatty() and sys.stdout.isatty()
     workspace = os.getcwd()
-    check_not_home(projects_dir, 'PROJECTS_DIR')
-    check_not_home(workspace, 'the working directory')
-    import_sessions = rest[:1] == ['--import-sessions']
+    import_sessions = not shell and rest[:1] == ['--import-sessions']
     if import_sessions:
         rest = rest[1:]
         if agent != 'claude':
             die(f'session import is only supported for Claude Code profiles, not {profiles.AGENTS[agent]}')
+    if profiles.is_home_or_ancestor(workspace):
+        if interactive or import_sessions:
+            die('refusing to mount the home directory or its parent as the working directory')
+        mount_workspace = False
+        container_workspace = '/workspace'
+    else:
+        mount_workspace = True
+        container_workspace = workspace
     clash = profiles.project_clash(name, values, everyone)
     if clash:
         die(f'profile {name} and profile {clash} would use the same Compose project, i.e. the same gateway and home; '
@@ -559,16 +612,17 @@ def launch(name, rest, force_build=False, verbose=False, diagnostics=None):
                 'give it its own proxy or set ALLOW_SHARED_PROXY=1 to allow it')
 
     env = dict(os.environ)
+    env['DOCKER_BUILDKIT'] = '1'
+    env['COMPOSE_DOCKER_CLI_BUILD'] = '1'
     for key in ('SOCKS5_RESOLVED_IP', 'SOCKS5_BOOTSTRAP_IP'):
         env.pop(key, None)  # only a fresh resolution may set the proxy address
     for setting in profiles.settings(name):
         env[setting.key] = profiles.effective(setting, values, agent)
     project = env['COMPOSE_PROJECT']
     env['AGENT'] = agent
-    env['WORKSPACE_DIR'], env['PROJECTS_DIR'] = workspace, projects_dir
+    env['WORKSPACE_DIR'] = container_workspace
     proxy_config_path = (diagnostics or profiles.state_dir() / 'profiles' / name) / 'proxies.json'
     env['PROFILE_PROXY_CONFIG'] = str(proxy_config_path)
-    env['HOST_SSH_DIR'] = expand_path(env['HOST_SSH_DIR'], 'HOST_SSH_DIR')
     env['HOST_UID'] = os.environ.get('HOST_UID', str(os.getuid()))
     env['HOST_GID'] = os.environ.get('HOST_GID', str(os.getgid()))
     env['DOCKER_GID'] = os.environ.get('DOCKER_GID') or str(os.stat('/var/run/docker.sock').st_gid)
@@ -580,6 +634,7 @@ def launch(name, rest, force_build=False, verbose=False, diagnostics=None):
     try:
         profiles.check_host_ports(env['HOST_PORTS'])
         profiles.check_blocked_domains(env['BLOCKED_DOMAINS'])
+        mounts = profiles.parse_mounts(env['MOUNTS'])
     except ValueError as error:
         die(f'{error} (in {profile_file})')
 
@@ -615,10 +670,21 @@ def launch(name, rest, force_build=False, verbose=False, diagnostics=None):
                 message = message.replace(value, '[redacted]')
         return message
 
-    def compose_run(args, **kwargs):
+    def compose_run(args, stream=False, **kwargs):
         if args[:1] == ['run']:
             return subprocess.run([*compose, *args], env=env, **kwargs)
         kwargs.pop('check', None)
+        if stream:
+            process = subprocess.Popen([*compose, *args], env=env, stdout=subprocess.PIPE,
+                                       stderr=subprocess.STDOUT, bufsize=0)
+            for line in iter(process.stdout.readline, b''):
+                sys.stderr.write(redact(line))
+                sys.stderr.flush()
+            process.stdout.close()
+            code = process.wait()
+            if code:
+                raise subprocess.CalledProcessError(code, [*compose, *args], output=b'', stderr=b'')
+            return subprocess.CompletedProcess([*compose, *args], 0, b'', b'')
         display = verbose and 'stdout' not in kwargs
         kwargs.setdefault('stdout', subprocess.PIPE)
         result = subprocess.run([*compose, *args], env=env, stderr=subprocess.PIPE, **kwargs)
@@ -675,7 +741,7 @@ def launch(name, rest, force_build=False, verbose=False, diagnostics=None):
             return 1
         env['SOCKS5_RESOLVED_IP'] = resolved.stdout.decode().strip()
         run(['config', '--quiet'], check=True)
-        build_images(env, force_build, verbose, progress, run, gateway_only=diagnostics is not None)
+        build_images(env, force_build, verbose, progress, run, gateway_only=diagnostics is not None, tty=tty)
         if diagnostics is not None:
             return run(['run', '--rm', '--no-deps', '-T', '-e', 'AI_BOX_CHECK=1', 'vpn-gateway'],
                        capture_output=True)
@@ -685,11 +751,26 @@ def launch(name, rest, force_build=False, verbose=False, diagnostics=None):
         forwarder = start_port_forwarder(name, gateway_id)
         if tty:
             sys.stderr.write('\r\x1b[K')
-        country = values.get('EXPECTED_EXIT_COUNTRY')
-        print(f"Ready: profile {name}, agent {agent}" + (f", expected country {country}" if country else '') + ', gateway ready', flush=True)
+        if interactive:
+            country = values.get('EXPECTED_EXIT_COUNTRY')
+            print(f"Ready: profile {name}, agent {agent}" + (f", expected country {country}" if country else '') + ', gateway ready', flush=True)
+        mount_args = ['-v', f'{workspace}:{workspace}'] if mount_workspace else []
+        seen_targets = {os.path.normpath(workspace)} if mount_workspace else set()
+        for host_path, container_path, mode in mounts:
+            if not os.path.exists(host_path):
+                continue
+            target_key = os.path.normpath(container_path)
+            if target_key in seen_targets:
+                continue
+            seen_targets.add(target_key)
+            mount_args.extend(['-v', f'{host_path}:{container_path}:{mode}'])
+        run_flags = [] if interactive else ['-T']
+        command = ['bash', *rest] if shell else [AGENT_COMMAND[agent], *rest]
         old = signal.signal(signal.SIGINT, signal.SIG_IGN)  # the agent owns Ctrl+C
         try:
-            return run(['run', '--rm', '--no-deps', *import_args, 'agent', AGENT_COMMAND[agent], *rest]).returncode
+            title = f'{name} (sh)' if shell else name
+            with tmux_window_title(title, enabled=interactive and diagnostics is None):
+                return run(['run', '--rm', '--no-deps', *run_flags, *mount_args, *import_args, 'agent', *command]).returncode
         finally:
             signal.signal(signal.SIGINT, old)
     except subprocess.CalledProcessError as error:
@@ -716,23 +797,34 @@ def main(argv):
     if args[0] in ('-h', '--help'):
         print(USAGE)
         return 0
-    verbose = args[0] == '--verbose'
-    if verbose:
-        args = args[1:]
-        if not args:
-            die('usage: ai-box --verbose PROFILE [ARGS...]')
+    verbose = force_build = shell = False
+    while args and args[0] in ('--verbose', '--build', '--shell'):
+        flag = args.pop(0)
+        if flag == '--verbose':
+            verbose = True
+        elif flag == '--build':
+            force_build = True
+        else:
+            shell = True
+    if not args:
+        if shell:
+            return choose(shell=True, force_build=force_build, verbose=verbose)
+        die('usage: ai-box [--verbose] [--build] [--shell] PROFILE [ARGS...]')
+    if args[0].startswith('--'):
+        if force_build or shell or (verbose and args[0] != '--check'):
+            die(f'{args[0]} cannot be combined with launch flags\n{USAGE}')
     if args[0] == '--check':
         if len(args) != 2:
             die('usage: ai-box --check PROFILE')
         return check_profile(args[1])
-    if args[0] == '--build':
-        if len(args) < 2:
-            die('usage: ai-box --build PROFILE [ARGS...]')
-        return launch(args[1], args[2:], True, verbose)
     if args[0] == '--new':
         if len(args) != 3:
             die('usage: ai-box --new PROFILE AGENT')
         return new_profile(args[1], args[2])
+    if args[0] == '--default':
+        if len(args) != 3:
+            die('usage: ai-box --default AGENT PROFILE')
+        return set_default_command(args[1], args[2])
     if args[0] == '--ports':
         if len(args) != 1:
             die('usage: ai-box --ports')
@@ -767,7 +859,7 @@ def main(argv):
         return down(args[1])
     if args[0].startswith('-'):
         die(f'unknown option {args[0]}\n{USAGE}')
-    return launch(args[0], args[1:], verbose=verbose)
+    return launch(args[0], args[1:], force_build=force_build, verbose=verbose, shell=shell)
 
 
 if __name__ == '__main__':

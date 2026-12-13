@@ -123,13 +123,20 @@ class Checks(unittest.TestCase):
     @unittest.skipUnless(shutil.which('docker'), 'needs docker compose')
     def test_profiles_share_images(self):
         env = {**os.environ, 'BOX_HOSTNAME': 'desktop-test', 'TZ': 'UTC', 'BOX_LOCALE': 'en_US.UTF-8',
-               'WORKSPACE_DIR': '/tmp', 'PROJECTS_DIR': '/tmp', 'HOST_SSH_DIR': '/tmp', 'HOST_BRIDGE_DIR': '/tmp',
-               'HOST_PORTS': ''}
+               'WORKSPACE_DIR': '/tmp', 'HOST_BRIDGE_DIR': '/tmp', 'HOST_PORTS': ''}
         images = set()
         for project in ('ai-box-one', 'ai-box-two'):
             out = subprocess.run(['docker', 'compose', '-f', str(ROOT / 'docker-compose.yml'), '-p', project,
                                   'config', '--format', 'json'], env=env, capture_output=True, check=True).stdout
-            images.add(tuple(sorted((name, svc['image']) for name, svc in json.loads(out)['services'].items())))
+            config_data = json.loads(out)
+            images.add(tuple(sorted((name, svc['image']) for name, svc in config_data['services'].items())))
+            self.assertIn('agent-home', config_data['volumes'])
+            self.assertNotIn('claude-home', config_data['volumes'])
+            agent_volumes = config_data['services']['agent']['volumes']
+            self.assertTrue(any(v.get('source') == 'agent-home' and v.get('target') == '/home/agent'
+                                for v in agent_volumes), agent_volumes)
+            self.assertFalse(any('/home/claude' in str(v) or 'claude-home' in str(v)
+                                 for v in agent_volumes), agent_volumes)
         self.assertEqual(len(images), 1)
 
     def test_environment_scrub(self):
@@ -138,6 +145,24 @@ class Checks(unittest.TestCase):
         result = subprocess.check_output([str(ROOT / 'agent-entrypoint.sh'), 'env'], env=env, text=True)
         self.assertFalse(any(line.split('=')[0].lower().endswith('_proxy') or
                              line.lower().startswith('anthropic_base_url=') for line in result.splitlines()))
+
+    def test_custom_locale_on_demand_via_locpath(self):
+        with tempfile.TemporaryDirectory() as raw:
+            env = {**os.environ, 'HOME': raw, 'LANG': 'nl_NL.UTF-8', 'LC_ALL': 'nl_NL.UTF-8'}
+            output = subprocess.check_output(
+                [str(ROOT / 'agent-entrypoint.sh'), 'bash', '-c',
+                 'python3 -c "import locale; locale.setlocale(locale.LC_ALL, \\"\\"); '
+                 'print(locale.getlocale())" && locale charmap'],
+                env=env, text=True,
+            )
+            lines = output.strip().splitlines()
+            self.assertEqual(lines[-1], 'UTF-8')
+            self.assertIn('nl_NL', lines[0])
+            for bad_loc in ('bad/locale', '..'):
+                bad = subprocess.run([str(ROOT / 'agent-entrypoint.sh'), 'true'],
+                                     env={**os.environ, 'HOME': raw, 'LANG': bad_loc, 'LC_ALL': bad_loc},
+                                     capture_output=True, text=True)
+                self.assertNotEqual(bad.returncode, 0, bad_loc)
 
 
 if __name__ == '__main__':

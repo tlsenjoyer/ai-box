@@ -21,7 +21,7 @@ with tempfile.TemporaryDirectory() as directory:
     root = Path(directory)
     for path in ROOT.iterdir():
         if path.name in ('ai-box', '.dockerignore', 'Dockerfile.gateway', 'docker-compose.yml', 'unbound.conf',
-                         'resolv.conf', 'entrypoint.sh') or path.suffix == '.py':
+                         'resolv.conf', 'entrypoint.sh', 'ensure-locale.sh') or path.suffix == '.py':
             shutil.copy(path, root)
     compose = root / 'docker-compose.yml'
     compose.write_text(compose.read_text().replace('ai-box-vpn-gateway', image))
@@ -46,14 +46,14 @@ with tempfile.TemporaryDirectory() as directory:
                        image, '-c', 'import socket,time; s=socket.socket(); s.bind(("",1080)); s.listen(); '
                        'first,_=s.accept(); print("accepted",flush=True); second,_=s.accept(); time.sleep(60)')
         silent_ip = docker('inspect', '--format', '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}', silent)
-        profile.write_text(f'AGENT=claude\nPROJECTS_DIR=/tmp\nCOMPOSE_PROJECT={project}\n'
+        profile.write_text(f'AGENT=claude\nMOUNTS=\nCOMPOSE_PROJECT={project}\n'
                            f'SOCKS5_PROXY=socks5://test:test@{silent_ip}:1080\n')
         check('ok', 'skipped', 'failed', 'skipped', 'skipped')
         assert docker('logs', silent) == 'accepted'
         proxy = docker('run', '-d', '--network', network, '--name', project,
                        '-v', f'{ROOT}/tests/mock_socks5.py:/test:ro', '--entrypoint', 'python3', image, '-u', '/test')
         ip = docker('inspect', '--format', '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}', proxy)
-        profile.write_text(f'AGENT=claude\nPROJECTS_DIR=/tmp\nCOMPOSE_PROJECT={project}\n'
+        profile.write_text(f'AGENT=claude\nMOUNTS=\nCOMPOSE_PROJECT={project}\n'
                            f'SOCKS5_PROXY=socks5://test:test@{ip}:1080\nBLOCKED_DOMAINS=api.anthropic.com\n')
         check('ok', 'skipped', 'ok', 'failed', 'skipped')
         unbound = root / 'unbound.conf'

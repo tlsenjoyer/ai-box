@@ -33,7 +33,7 @@ class Integrations(unittest.TestCase):
                 with socket.socket(socket.AF_UNIX) as conn:
                     conn.settimeout(5)
                     conn.connect(path)
-                    request = json.dumps(dict(tool='ping', args=['127.0.0.1'], cwd='/home/claude/container-only-directory')).encode()
+                    request = json.dumps(dict(tool='ping', args=['127.0.0.1'], cwd='/home/agent/container-only-directory')).encode()
                     conn.sendall(struct.pack('!I', len(request)) + request + b'hello')
                     conn.shutdown(socket.SHUT_WR)
                     stream = conn.makefile('rb')
