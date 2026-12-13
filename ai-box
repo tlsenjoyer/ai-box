@@ -436,7 +436,7 @@ def build_key(build):
     return digest.hexdigest()
 
 
-def build_images(compose, env, force=False, verbose=False, progress=print, run=None):
+def build_images(env, force, verbose, progress, run, gateway_only):
     config = run(['config', '--format', 'json'], stdout=subprocess.PIPE, text=True, check=True).stdout
     services = json.loads(config)['services']
     state = profiles.state_dir() / 'build.json'
@@ -451,8 +451,10 @@ def build_images(compose, env, force=False, verbose=False, progress=print, run=N
         return result.stdout.strip() if not result.returncode else ''
 
     pending = []
-    current = {}
+    current = saved.copy()
     for service, spec in services.items():
+        if gateway_only and service != 'vpn-gateway':
+            continue
         if not spec.get('build'):
             continue
         name = spec['image']
@@ -663,10 +665,10 @@ def launch(name, rest, force_build=False, verbose=False, diagnostics=None):
             return 1
         env['SOCKS5_RESOLVED_IP'] = resolved.stdout.decode().strip()
         run(['config', '--quiet'], check=True)
+        build_images(env, force_build, verbose, progress, run, gateway_only=diagnostics is not None)
         if diagnostics is not None:
-            return run(['run', '--build', '--rm', '--no-deps', '-T', '-e', 'AI_BOX_CHECK=1', 'vpn-gateway'],
+            return run(['run', '--rm', '--no-deps', '-T', '-e', 'AI_BOX_CHECK=1', 'vpn-gateway'],
                        capture_output=True)
-        build_images(compose, env, force_build, verbose, progress, run)
         progress('Starting gateway')
         run(['up', '-d', '--wait', 'vpn-gateway'], check=True)
         gateway_id = run(['ps', '-q', 'vpn-gateway'], stdout=subprocess.PIPE, text=True, check=True).stdout.split()[0]

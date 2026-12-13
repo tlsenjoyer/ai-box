@@ -24,6 +24,24 @@ def nft(script):
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
+def lookup_country():
+    try:
+        result = subprocess.run(
+            ['setpriv', '--reuid=65532', '--regid=65532', '--clear-groups',
+             '--bounding-set=-all', 'curl',
+             '--noproxy', '*', '--silent', '--fail', '--max-time', '10',
+             '--max-filesize', '4096', 'https://1.1.1.1/cdn-cgi/trace'],
+            capture_output=True, timeout=12, check=True)
+        fields = dict(line.split('=', 1) for line in result.stdout.decode().splitlines() if '=' in line)
+        ipaddress.IPv4Address(fields['ip'])
+        country = expected_country(fields['loc'])
+        if not country:
+            raise ValueError('unknown country')
+    except (subprocess.SubprocessError, ValueError, KeyError, UnicodeError):
+        country = None
+    return country
+
+
 def main():
     expected = expected_country(os.environ.get('EXPECTED_EXIT_COUNTRY', ''))
     if not expected:
@@ -37,20 +55,7 @@ def main():
         now = time.monotonic()
         if now >= next_check:
             next_check = now + INTERVAL
-            try:
-                result = subprocess.run(
-                    ['setpriv', '--reuid=65532', '--regid=65532', '--clear-groups',
-                     '--bounding-set=-all', 'curl',
-                     '--noproxy', '*', '--silent', '--fail', '--max-time', '10',
-                     '--max-filesize', '4096', 'https://1.1.1.1/cdn-cgi/trace'],
-                    capture_output=True, timeout=12, check=True)
-                fields = dict(line.split('=', 1) for line in result.stdout.decode().splitlines() if '=' in line)
-                ipaddress.IPv4Address(fields['ip'])
-                country = expected_country(fields['loc'])
-                if not country:
-                    raise ValueError('unknown country')
-            except (subprocess.SubprocessError, ValueError, KeyError, UnicodeError):
-                country = None
+            country = lookup_country()
             if country == expected:
                 nft('flush set inet ai_guard country_allowed\n'
                     f'add element inet ai_guard country_allowed {{ tcp timeout {LIFETIME}s }}\n')
@@ -69,5 +74,7 @@ def main():
 if __name__ == '__main__':
     if sys.argv[1:] == ["--validate"]:
         expected_country(os.environ.get("EXPECTED_EXIT_COUNTRY", ""))
+    elif sys.argv[1:] == ['--check']:
+        sys.exit(lookup_country() != expected_country(os.environ['EXPECTED_EXIT_COUNTRY']))
     else:
         main()

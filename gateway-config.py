@@ -6,6 +6,7 @@ import os
 import re
 import socket
 import sys
+import time
 from pathlib import Path
 from urllib.parse import quote, unquote, urlsplit
 
@@ -72,24 +73,28 @@ def config(env):
     return host, port, 'socks5://' + quote(user, safe='') + ':' + quote(password, safe='') + f'@{host}:{port}'
 
 
-def mihomo_config(host, port, user, password, intermediate=None):
+def mihomo_config(host, port, user, password, intermediate=None, check=False):
     """A profile-local Mihomo route. Linux TUN setup is owned by the gateway entrypoint."""
+    listener = rule = ''
     selected = ''
     dialer = ''
     if intermediate:
+        if check:
+            listener = 'socks-port: 7891\n'
+            rule = '  - IN-PORT,7891,selected-intermediate\n'
         intermediate = dict(intermediate)
         intermediate['name'] = 'selected-intermediate'
         intermediate.pop('dialer-proxy', None)
         selected = '  - ' + json.dumps(intermediate, ensure_ascii=False, separators=(',', ':')) + '\n'
         dialer = '    dialer-proxy: selected-intermediate\n'
-    return ("mode: rule\nlog-level: silent\nallow-lan: false\n"
+    return (listener + "mode: rule\nlog-level: silent\nallow-lan: false\n"
             "proxies:\n" + selected + "  - name: profile-egress\n    type: socks5\n"
             f"    server: {host}\n    port: {port}\n    udp: true\n"
             f"    username: {json.dumps(user)}\n    password: {json.dumps(password)}\n" + dialer +
             "tun:\n  enable: true\n  device: tun0\n  file-descriptor: 3\n"
             "  stack: gvisor\n  mtu: 1500\n  inet4-address: [198.18.0.1/15]\n"
             "  auto-route: false\n  auto-detect-interface: false\n"
-            "rules:\n  - MATCH,profile-egress\n")
+            "rules:\n" + rule + "  - MATCH,profile-egress\n")
 
 
 def intermediate_proxy(env):
@@ -164,18 +169,44 @@ def unbound_refusals(domains):
 def check_route():
     host, port, proxy = config(os.environ)
     user, password = (part.encode() for part in _parse(proxy)[2:])
+    chained = intermediate_proxy(os.environ) is not None
+    os.setgroups([])
+    os.setgid(65532)
+    os.setuid(65532)
     print('Configuration: ok', flush=True)
+    stage = 'Intermediate' if chained else 'SOCKS5'
     try:
-        with socket.create_connection((host, port), timeout=5) as conn:
+        if chained:
+            for attempt in range(50):
+                try:
+                    conn = socket.create_connection(('127.0.0.1', 7891), timeout=8)
+                    break
+                except ConnectionRefusedError:
+                    if attempt == 49:
+                        raise
+                    time.sleep(0.1)
+        else:
+            conn = socket.create_connection((host, port), timeout=5)
+        with conn, conn.makefile('rb') as reply:
+            if chained:
+                conn.sendall(b'\x05\x01\x00')
+                if reply.read(2) != b'\x05\x00':
+                    raise ConnectionError
+                conn.sendall(b'\x05\x01\x00\x01' + socket.inet_aton(host) + port.to_bytes(2, 'big'))
+                if reply.read(4) != b'\x05\x00\x00\x01' or len(reply.read(6)) != 6:
+                    raise ConnectionError
+                print('Intermediate: ok', flush=True)
+                stage = 'SOCKS5'
             conn.sendall(b'\x05\x01\x02')
-            if conn.recv(2, socket.MSG_WAITALL) != b'\x05\x02':
+            if reply.read(2) != b'\x05\x02':
                 raise ConnectionError
             conn.sendall(b'\x01' + bytes([len(user)]) + user + bytes([len(password)]) + password)
-            if conn.recv(2, socket.MSG_WAITALL) != b'\x01\x00':
+            if reply.read(2) != b'\x01\x00':
                 raise ConnectionError
     except OSError:
+        print(f'{stage}: failed')
         raise SystemExit(1) from None
-    print('SOCKS5: ok', flush=True)
+    print('SOCKS5: ok')
 
 
 def main():
@@ -208,11 +239,10 @@ def main():
     path = Path('/run/mihomo.yaml')
     path.unlink(missing_ok=True)
     with path.open('x') as stream:
-        route = mihomo_config(host, port, *_parse(proxy)[2:], intermediate)
+        route = mihomo_config(host, port, *_parse(proxy)[2:], intermediate, os.environ.get("AI_BOX_CHECK") == "1")
         stream.write(route)
     path.chmod(0o600)
     os.chown(path, 65532, 65532)
-
 
 
 if __name__ == '__main__':

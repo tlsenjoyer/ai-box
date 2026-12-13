@@ -20,11 +20,12 @@ def docker(*args):
 with tempfile.TemporaryDirectory() as directory:
     root = Path(directory)
     for path in ROOT.iterdir():
-        if path.is_file() and path.name != '.git':
+        if path.name in ('ai-box', '.dockerignore', 'Dockerfile.gateway', 'docker-compose.yml', 'unbound.conf',
+                         'resolv.conf', 'entrypoint.sh') or path.suffix == '.py':
             shutil.copy(path, root)
     compose = root / 'docker-compose.yml'
     compose.write_text(compose.read_text().replace('ai-box-vpn-gateway', image))
-    env = dict(os.environ, XDG_CONFIG_HOME=directory, XDG_STATE_HOME=str(root / "state"))
+    env = dict(os.environ, XDG_STATE_HOME=str(root / 'state'))
     profiles = root / 'config' / 'ai-box' / 'profiles'
     env['XDG_CONFIG_HOME'] = str(root / 'config')
     profiles.mkdir(parents=True)
@@ -56,7 +57,32 @@ with tempfile.TemporaryDirectory() as directory:
         profile.write_text(f'AGENT=claude\nPROJECTS_DIR=/tmp\nCOMPOSE_PROJECT={project}\n'
                            f'SOCKS5_PROXY=socks5://test:test@{ip}:1080\nBLOCKED_DOMAINS=api.anthropic.com\n')
         check('ok', 'skipped', 'ok', 'failed', 'skipped')
+        unbound = root / 'unbound.conf'
+        unbound.write_text(unbound.read_text().replace('server:', 'server:\n    local-data: "api.anthropic.com. A 192.0.2.1"'))
+        profile.write_text(profile.read_text().split('BLOCKED_DOMAINS')[0])
+        check('ok', 'skipped', 'ok', 'ok', 'skipped')
+        curl = root / 'curl'
+        curl.write_text("#!/bin/sh\nprintf 'ip=192.0.2.1\\nloc=NL\\n'\n")
+        curl.chmod(0o755)
+        compose.write_text(compose.read_text().replace('    volumes:', '    volumes:\n      - ./curl:/usr/bin/curl:ro', 1))
+        profile.write_text(profile.read_text() + 'EXPECTED_EXIT_COUNTRY=US\n')
+        check('ok', 'skipped', 'ok', 'ok', 'failed')
+        relay = docker('run', '-d', '--network', network, '--name', project + '-relay',
+                       '-v', f'{ROOT}/tests/mock_socks5_forward.py:/test:ro', '--entrypoint', 'python3', image, '-u', '/test')
+        hop = docker('inspect', '--format', '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}', relay)
+        node = root / 'node.yaml'
+        node.write_text(f'proxies:\n  - {{name: relay, type: socks5, server: {hop}, port: 1080}}\n')
+        subprocess.run([root / 'ai-box', '--add-proxy', node], env=env, check=True)
+        subprocess.run([root / 'ai-box', '--set-proxy', 'work', 'manual', 'relay'], env=env, check=True)
+        profile.write_text(profile.read_text().replace('COUNTRY=US', 'COUNTRY=NL'))
+        check('ok', 'ok', 'ok', 'ok', 'ok')
+        assert f'CONNECT {ip} 1080' in docker('logs', relay)
+        profile.write_text(profile.read_text().replace('test:test', 'test:invalid'))
+        check('ok', 'ok', 'failed', 'skipped', 'skipped')
+        docker('stop', '-t', '1', relay)
+        check('ok', 'failed', 'skipped', 'skipped', 'skipped')
     finally:
+        subprocess.run(['docker', 'rm', '-f', project + '-relay'], capture_output=True)
         subprocess.run(['docker', 'rm', '-f', project], capture_output=True)
         docker('network', 'rm', network)
-        docker('image', 'rm', image)
+        docker('image', 'rm', '--no-prune', image)

@@ -149,6 +149,8 @@ class Launcher(unittest.TestCase):
         self.assertNotIn('secret', result.stderr + result.stdout)
         self.assertNotIn('provider.example', result.stderr + result.stdout)
         self.assertFalse(any('up' in c['argv'] or 'agent' in c['argv'] for c in calls))
+        _, calls = self.run_box('--check', 'work', FAKE_CHECK='Configuration: ok\nSOCKS5: ok\nDNS: ok')
+        self.assertFalse(any('build' in c['argv'] or '--build' in c['argv'] for c in calls))
 
     def test_gateway_failure_suggests_check(self):
         self.profile('work')
