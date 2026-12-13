@@ -83,9 +83,26 @@ def x11_clipboard_args(env):
     return args
 
 
-def ssh_agent_args(env, mounts):
-    """Return Compose run args that expose the host ssh-agent through SSH_AUTH_SOCK when it is a socket."""
-    sock = env.get('SSH_AUTH_SOCK', '').strip()
+def configured_identity_agent():
+    """Return the IdentityAgent path the host's SSH config resolves for an arbitrary host, or ''."""
+    try:
+        result = subprocess.run(['ssh', '-G', 'ai-box-agent-probe.invalid'], capture_output=True, text=True,
+                                stdin=subprocess.DEVNULL, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return ''
+    for line in result.stdout.splitlines():
+        key, _, value = line.partition(' ')
+        if key.lower() == 'identityagent' and value.startswith('/'):
+            return value.strip()
+    return ''
+
+
+def ssh_agent_args(env, mounts, configured=configured_identity_agent):
+    """Return Compose run args that expose the host ssh-agent through SSH_AUTH_SOCK when it is a socket.
+
+    Without SSH_AUTH_SOCK, fall back to the IdentityAgent socket from the host's SSH config.
+    """
+    sock = env.get('SSH_AUTH_SOCK', '').strip() or configured()
     if not sock or not _is_socket(sock):
         return []
     sock = os.path.realpath(sock)

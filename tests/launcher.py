@@ -102,6 +102,8 @@ class Launcher(unittest.TestCase):
         (self.bin / 'docker').write_text(FAKE_DOCKER)
         (self.bin / 'curl').write_text('#!/bin/sh\ntouch "$CALLS.lookup"\nprintf "%s" "$FAKE_DOH"\n')
         (self.bin / 'editor').write_text('#!/bin/sh\nprintf "%s\\n" "$1" > "$CALLS.editor"\n')
+        (self.bin / 'ssh').write_text('#!/bin/sh\n[ "$1" = -G ] || exit 255\nprintf "user agent\\n"\n'
+                                      '[ -z "$FAKE_IDENTITY_AGENT" ] || printf "identityagent %s\\n" "$FAKE_IDENTITY_AGENT"\n')
         (self.bin / 'tmux').write_text('''#!/usr/bin/env python3
 import json, os, sys
 with open(os.environ['CALLS'] + '.tmux', 'a') as f:
@@ -135,7 +137,8 @@ if sys.argv[1:2] == ['display-message']:
                 'GIT_CONFIG_GLOBAL': str(self.tmp / 'gitconfig'), 'DOCKER_GID': '1000',
                 'CALLS': str(self.calls), 'EDITOR': str(self.bin / 'editor'), 'VISUAL': '',
                 'FAKE_DOH': '', 'TMUX': '', 'TMUX_PANE': '',
-                'DISPLAY': '', 'XAUTHORITY': '', 'AI_BOX_X11_DIR': str(self.tmp / 'x11'), **extra}
+                'DISPLAY': '', 'XAUTHORITY': '', 'AI_BOX_X11_DIR': str(self.tmp / 'x11'),
+                'SSH_AUTH_SOCK': '', 'FAKE_IDENTITY_AGENT': '', **extra}
 
     def run_box(self, *args, **extra):
         self.calls.unlink(missing_ok=True)
@@ -1587,6 +1590,17 @@ if sys.argv[1:2] == ['display-message']:
         for value in ('', str(outside / 'missing'), str(outside / 'plain')):
             with self.subTest(sock=value):
                 result, calls = self.run_box('work', SSH_AUTH_SOCK=value)
+                self.assertEqual(result.returncode, 37, result.stderr)
+                self.assertFalse(any('SSH_AUTH_SOCK' in a for a in self.final_run(calls)['argv']))
+
+        # Without SSH_AUTH_SOCK, the IdentityAgent socket from the host SSH config is forwarded instead.
+        self.profile('work', MOUNTS='~/.ssh:/home/agent/.ssh')
+        result, calls = self.run_box('work', SSH_AUTH_SOCK='', FAKE_IDENTITY_AGENT=str(inside))
+        self.assertEqual(result.returncode, 37, result.stderr)
+        self.assertIn('SSH_AUTH_SOCK=/home/agent/.ssh/agent.sock', self.final_run(calls)['argv'])
+        for value in ('none', 'SSH_AUTH_SOCK', str(outside / 'plain')):
+            with self.subTest(identity_agent=value):
+                result, calls = self.run_box('work', SSH_AUTH_SOCK='', FAKE_IDENTITY_AGENT=value)
                 self.assertEqual(result.returncode, 37, result.stderr)
                 self.assertFalse(any('SSH_AUTH_SOCK' in a for a in self.final_run(calls)['argv']))
 
