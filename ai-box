@@ -287,39 +287,58 @@ def down(name):
                            '-p', project, 'down'], env=env).returncode
 
 
+def build_key(build):
+    dockerfile = INFRA / build['dockerfile']
+    digest = hashlib.sha256(json.dumps(build, sort_keys=True).encode())
+    inputs = {dockerfile, INFRA / '.dockerignore'}
+    # shortcut: both Dockerfiles use literal, single-line local COPY sources, revisit for globs or ADD
+    for line in dockerfile.read_text().splitlines():
+        if line.startswith('COPY ') and not line.startswith('COPY --from='):
+            inputs.update(INFRA / source for source in shlex.split(line)[1:-1])
+    for path in sorted(inputs):
+        digest.update(str(path.relative_to(INFRA)).encode())
+        digest.update(str(path.stat().st_mode).encode())
+        digest.update(hashlib.sha256(path.read_bytes()).digest())
+    return digest.hexdigest()
+
+
 def build_images(compose, env, force=False, verbose=False, progress=print, run=None):
     config = run(['config', '--format', 'json'], stdout=subprocess.PIPE, text=True, check=True).stdout
     services = json.loads(config)['services']
-    fingerprint = hashlib.sha256(config.encode())
-    # Compose's build context is the repository root. Hash its files so Dockerfile COPY inputs count too.
-    for path in sorted(INFRA.rglob('*')):
-        if path.is_file() and '.git' not in path.parts and '__pycache__' not in path.parts:
-            fingerprint.update(str(path.relative_to(INFRA)).encode())
-            fingerprint.update(path.read_bytes())
-    key = fingerprint.hexdigest()
     state = profiles.state_dir() / 'build.json'
     try:
-        previous = json.loads(state.read_text())
+        saved = json.loads(state.read_text())
     except (OSError, ValueError):
-        previous = {}
-    images = {service['image']: subprocess.run(
-        ['docker', 'image', 'inspect', '--format', '{{.Id}}', service['image']], capture_output=True,
-        text=True, env=env) for service in services.values() if service.get('build')}
-    present = all(image.returncode == 0 for image in images.values())
-    identities = {name: image.stdout.strip() for name, image in images.items()}
-    saved = previous.get(str(INFRA), {})
-    if not force and present and saved == {'inputs': key, 'images': identities}:
+        saved = {}
+
+    def image_id(name, required=False):
+        result = subprocess.run(['docker', 'image', 'inspect', '--format', '{{.Id}}', name],
+                                capture_output=True, text=True, check=required, env=env)
+        return result.stdout.strip() if not result.returncode else ''
+
+    pending = []
+    current = {}
+    for service, spec in services.items():
+        if not spec.get('build'):
+            continue
+        name = spec['image']
+        key, identity = build_key(spec['build']), image_id(name)
+        current[name] = [key, identity]
+        if force or not identity or saved.get(name) != current[name]:
+            pending.append(service)
+    if not pending:
         if verbose:
             progress('Images are current; skipping build')
         return
-    progress('Building images')
-    run(['build'], check=True)
+    progress('Building images: ' + ', '.join(pending))
+    run(['build', *pending], check=True)
+    for service in pending:
+        name = services[service]['image']
+        current[name][1] = image_id(name, required=True)
     state.parent.mkdir(parents=True, exist_ok=True)
-    images = {service['image']: subprocess.run(
-        ['docker', 'image', 'inspect', '--format', '{{.Id}}', service['image']], capture_output=True,
-        text=True, check=True, env=env).stdout.strip() for service in services.values() if service.get('build')}
-    previous[str(INFRA)] = {'inputs': key, 'images': images}
-    state.write_text(json.dumps(previous))
+    with tempfile.NamedTemporaryFile('w', dir=state.parent, delete=False) as stream:
+        json.dump(current, stream)
+    os.replace(stream.name, state)
 
 
 def launch(name, rest, force_build=False, verbose=False):

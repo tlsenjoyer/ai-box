@@ -50,6 +50,27 @@ sys.exit(41 if 'build' in argv and os.environ.get('FAKE_BUILD_FAIL') == '1' else
 
 
 class Launcher(unittest.TestCase):
+    def test_only_changed_build_inputs_rebuild_their_image(self):
+        import shutil
+        repo = self.tmp / 'repo'
+        shutil.copytree(ROOT, repo, ignore=shutil.ignore_patterns('.git', '__pycache__', 'mihomo-sub.txt'))
+        self.link = repo / 'ai-box'
+        self.profile('work')
+
+        def builds(**env):
+            result, calls = self.run_box('work', **env)
+            self.assertEqual(result.returncode, 37, result.stderr)
+            return [c['argv'][c['argv'].index('build') + 1:] for c in calls if 'build' in c['argv']]
+
+        self.assertTrue(builds())
+        self.profile('work', EXPECTED_EXIT_COUNTRY='NL')
+        self.assertEqual(builds(), [])
+        for filename, service in [('Dockerfile.agent', 'agent'), ('entrypoint.sh', 'vpn-gateway')]:
+            with (repo / filename).open('a') as stream:
+                stream.write('# change\n')
+            self.assertEqual(builds(), [[service]])
+        self.assertEqual(builds(HOST_UID='5042'), [['agent']])
+
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory(prefix='ai box ')
         self.addCleanup(self.dir.cleanup)
