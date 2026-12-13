@@ -17,7 +17,7 @@ ai-box контролирует сетевой маршрут агента, но
 
 ### 1. Проверьте хост
 
-Нужны WSL2, Docker Engine с Compose на этом же хосте, Python 3, а также TUN и nftables в ядре.
+Нужны WSL2, Docker Engine с Compose на этом же хосте, Python 3 с PyYAML, а также TUN и nftables в ядре. На Ubuntu PyYAML можно установить командой `sudo apt install python3-yaml`.
 
 ```bash
 test -r /sys/class/misc/tun/dev    # TUN есть; если нет — sudo modprobe tun
@@ -93,7 +93,11 @@ ai-box --new ИМЯ claude|agy  # создать профиль; имя — ст
 ai-box ИМЯ [АРГУМЕНТЫ…]      # запустить агента, аргументы уходят ему
 ai-box --ports               # показать пробросы портов
 ai-box --down ИМЯ            # остановить профиль, данные сохраняются
+ai-box --import-subscription ИМЯ URL # импортировать Mihomo-подписку с явным списком proxies
+ai-box --update-subscription ИМЯ     # обновить её локальную копию
 ```
+
+Загрузка происходит только по команде импорта или обновления через сеть хоста. В каталог попадают только проверенные узлы, без маршрутов и DNS-политики поставщика. Последняя корректная копия хранится в `~/.config/ai-box/proxies.json` и используется локально.
 
 | Настройка | Зачем |
 |---|---|

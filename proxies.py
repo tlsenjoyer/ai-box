@@ -1,0 +1,177 @@
+"""Local catalog and safe import of Mihomo proxy subscriptions."""
+import json
+import os
+from pathlib import Path
+import tempfile
+from urllib.parse import urlsplit
+from urllib.request import Request, urlopen
+
+import yaml
+
+import profiles
+
+def _catalog_path():
+    return profiles.config_dir() / 'proxies.json'
+PROXY_TYPES = {'ss', 'socks5', 'http', 'vmess', 'vless', 'trojan', 'hysteria2', 'wireguard',
+               'ssh', 'snell', 'tuic', 'anytls', 'mieru', 'hysteria'}
+PROXY_FIELDS = {'name', 'type', 'server', 'port', 'username', 'password', 'cipher', 'uuid', 'alterId',
+                'udp', 'tls', 'sni', 'servername', 'skip-cert-verify', 'client-fingerprint', 'alpn',
+                'network', 'flow', 'packet-encoding', 'plugin', 'plugin-opts', 'obfs', 'obfs-password',
+                'auth', 'auth-str', 'private-key', 'public-key', 'reserved', 'peer', 'ip', 'ipv6',
+                'up', 'down', 'ports', 'version', 'ca', 'certificate', 'private-key', 'heartbeat-interval',
+                'ws-opts', 'grpc-opts', 'h2-opts', 'http-opts', 'reality-opts', 'smux', 'ech-opts',
+                'password', 'token', 'flow', 'client-id', 'hy2-opts', 'obfs-opts', 'udp-over-tcp',
+                'interface-name', 'ip-version', 'tfo', 'mptcp', 'routing-mark'}
+NESTED_FIELDS = {'path', 'headers', 'host', 'mode', 'service-name', 'servername', 'public-key', 'short-id',
+                 'fingerprint', 'password', 'obfs', 'auth', 'auth-str', 'key', 'id', 'cert', 'private-key',
+                 'alpn', 'allow-insecure', 'disable-sni', 'initial-window-size', 'max-frame-size', 'padding',
+                 'plugin', 'plugin-opts', 'up', 'down', 'bandwidth', 'receive-window', 'enable', 'no-delay',
+                 'heartbeat-interval', 'min-streams', 'protocol', 'udp', 'fast-open'}
+
+
+def _valid_name(value):
+    return (isinstance(value, str) and 0 < len(value) <= 128 and value == value.strip()
+            and not any(ord(char) < 32 or ord(char) == 127 for char in value))
+
+
+def _catalog():
+    path = _catalog_path()
+    if not path.exists():
+        return {'manual': {}, 'subscriptions': {}}
+    try:
+        value = json.loads(path.read_text())
+        if set(value) != {'manual', 'subscriptions'} or not isinstance(value['manual'], dict) or not isinstance(value['subscriptions'], dict):
+            raise ValueError
+        return value
+    except (OSError, ValueError, TypeError):
+        raise ValueError('local proxy catalog is invalid') from None
+
+
+def load_catalog():
+    """Return the shared catalog shape consumed by the launcher and proxy commands."""
+    return _catalog()
+
+
+def _write_catalog(value):
+    path = _catalog_path()
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path.parent.chmod(0o700)
+    descriptor, temporary = tempfile.mkstemp(prefix='.proxies-', dir=path.parent)
+    try:
+        os.fchmod(descriptor, 0o600)
+        with os.fdopen(descriptor, 'w') as stream:
+            json.dump(value, stream, ensure_ascii=False, separators=(',', ':'))
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
+def _no_aliases(text):
+    if len(text.encode()) > 5 * 1024 * 1024:
+        raise ValueError('subscription is too large')
+    try:
+        if any(isinstance(token, (yaml.tokens.AliasToken, yaml.tokens.AnchorToken)) for token in yaml.scan(text)):
+            raise ValueError('YAML anchors and aliases are unsupported')
+    except yaml.YAMLError:
+        raise ValueError('invalid Mihomo YAML') from None
+
+
+class _UniqueLoader(yaml.SafeLoader):
+    def construct_mapping(self, node, deep=False):
+        mapping = {}
+        for key_node, value_node in node.value:
+            key = self.construct_object(key_node, deep=deep)
+            if key in mapping:
+                raise ValueError('duplicate YAML key')
+            mapping[key] = self.construct_object(value_node, deep=deep)
+        return mapping
+
+
+def _scalar(value):
+    if isinstance(value, (str, int, float, bool)) or value is None:
+        return value
+    if isinstance(value, list):
+        return [_scalar(item) for item in value]
+    if isinstance(value, dict):
+        return {str(k): _scalar(v) for k, v in value.items() if isinstance(k, str) and k in NESTED_FIELDS}
+    raise ValueError('unsupported proxy value')
+
+
+def parse_proxies(text):
+    """Parse explicit Mihomo `proxies` YAML and return sanitized node dictionaries."""
+    _no_aliases(text)
+    try:
+        document = yaml.load(text, Loader=_UniqueLoader)
+    except (yaml.YAMLError, ValueError, TypeError):
+        raise ValueError('invalid Mihomo YAML') from None
+    if not isinstance(document, dict) or not isinstance(document.get('proxies'), list):
+        raise ValueError('subscription must contain an explicit proxies list')
+    nodes = {}
+    for item in document['proxies']:
+        if not isinstance(item, dict):
+            raise ValueError('invalid proxy entry')
+        name, kind = item.get('name'), item.get('type')
+        if not _valid_name(name) or name in nodes:
+            raise ValueError('invalid or duplicate proxy name')
+        if not isinstance(kind, str) or kind not in PROXY_TYPES:
+            raise ValueError('unsupported proxy type')
+        host, port = item.get('server'), item.get('port')
+        if not isinstance(host, str) or not host or len(host) > 253 or any(c.isspace() for c in host):
+            raise ValueError('invalid proxy server')
+        if not isinstance(port, int) or isinstance(port, bool) or not 1 <= port <= 65535:
+            raise ValueError('invalid proxy port')
+        required = {'ss': ('cipher', 'password'), 'vmess': ('uuid',), 'vless': ('uuid',),
+                    'trojan': ('password',), 'hysteria2': ('password',), 'wireguard': ('private-key',)}
+        if any(not item.get(field) for field in required.get(kind, ())):
+            raise ValueError('proxy is missing required parameters')
+        clean = {key: _scalar(value) for key, value in item.items() if key in PROXY_FIELDS}
+        clean.update(name=name, type=kind, server=host, port=port)
+        nodes[name] = clean
+    if not nodes:
+        raise ValueError('subscription contains no proxies')
+    return nodes
+
+
+def _fetch(url):
+    parsed = urlsplit(url)
+    if parsed.scheme not in ('https', 'http') or not parsed.hostname or parsed.username or parsed.password:
+        raise ValueError('subscription URL must be HTTP or HTTPS without embedded credentials')
+    try:
+        with urlopen(Request(url, headers={'User-Agent': 'ai-box'}), timeout=20) as response:
+            if response.status != 200:
+                raise ValueError('subscription download failed')
+            data = response.read(5 * 1024 * 1024 + 1)
+    except Exception:
+        raise ValueError('subscription download failed') from None
+    if len(data) > 5 * 1024 * 1024:
+        raise ValueError('subscription is too large')
+    return data.decode('utf-8')
+
+
+def _update(name, url=None):
+    if not _valid_name(name):
+        raise ValueError('invalid subscription name')
+    catalog = _catalog()
+    old = catalog['subscriptions'].get(name)
+    if url is None:
+        if not isinstance(old, dict) or not old.get('url'):
+            raise ValueError('subscription not found')
+        url = old['url']
+    nodes = parse_proxies(_fetch(url))
+    removed = sorted(set(old.get('nodes', {})) - set(nodes)) if isinstance(old, dict) else []
+    catalog['subscriptions'][name] = {'url': url, 'nodes': nodes}
+    _write_catalog(catalog)
+    return removed
+
+
+def import_subscription(name, url):
+    """Import or replace a named subscription, returning removed node names."""
+    return _update(name, url)
+
+
+def update_subscription(name):
+    """Refresh a subscription using its privately stored URL."""
+    return _update(name)
