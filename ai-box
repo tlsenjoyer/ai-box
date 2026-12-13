@@ -168,31 +168,43 @@ def select_item(title, lines, *, extra_keys=()):
     import tty
     fd = sys.stdin.fileno()
     saved = termios.tcgetattr(fd)
-    index = top = 0
+    index = top = cursor_row = 0
+    drawn = hidden = False
     out = sys.stdout
-    # Keep the whole frame (title + rows) within the terminal, scrolling when the list is taller.
+    # Keep the whole frame (wrapped title + rows) within the terminal, scrolling when the list is taller.
     size = shutil.get_terminal_size()
-    visible = min(len(lines), max(1, size.lines - 3))
     cols = max(1, size.columns)
+    title_lines = max(1, (len(title) + cols - 1) // cols)
+    visible = min(len(lines), max(1, size.lines - title_lines - 1))
+    longest = max(len(line) for line in lines)
     if cols >= 3:
-        inner = min(max(len(line) for line in lines), cols - 2)
+        bar_width = min(max(len(title), longest + 2), cols)
+        inner = bar_width - 2
         padded = [f' {line[:inner]:<{inner}} ' for line in lines]
     else:
         padded = [line[:cols].ljust(cols) for line in lines]
 
     def draw(first):
-        nonlocal top
+        nonlocal top, cursor_row, drawn
         top = min(max(top, index - visible + 1), index) if index < top + visible else index - visible + 1
-        if not first:
-            out.write(f'\x1b[{visible}A')
-        for position in range(top, top + visible):
+        if not first and cursor_row > 0:
+            out.write(f'\x1b[{cursor_row}A')
+        for offset in range(visible):
+            position = top + offset
             text = padded[position]
-            out.write('\x1b[2K\r' + (f'\x1b[44;97m{text}\x1b[0m' if position == index else text) + '\r\n')
+            suffix = '\r\n' if offset < visible - 1 else '\r'
+            out.write('\x1b[2K\r' + (f'\x1b[44;97m{text}\x1b[0m' if position == index else text) + suffix)
+        cursor_row = index - top
+        up = visible - 1 - cursor_row
+        if up > 0:
+            out.write(f'\x1b[{up}A')
         out.flush()
+        drawn = True
 
     try:
         tty.setraw(fd)
-        out.write(title + '\r\n')
+        hidden = True
+        out.write('\x1b[?25l' + title + '\r\n')
         draw(True)
         while True:
             key = read_key(fd)
@@ -206,9 +218,19 @@ def select_item(title, lines, *, extra_keys=()):
                 raise SystemExit(1)
             draw(False)
     finally:
-        termios.tcsetattr(fd, termios.TCSADRAIN, saved)
-        out.write('\r\n')
-        out.flush()
+        try:
+            if drawn:
+                down = visible - 1 - cursor_row
+                if down > 0:
+                    out.write(f'\x1b[{down}B')
+                out.write('\r\n')
+            elif hidden:
+                out.write('\r\n')
+            if hidden:
+                out.write('\x1b[?25h')
+            out.flush()
+        finally:
+            termios.tcsetattr(fd, termios.TCSADRAIN, saved)
 
 
 def choose(shell=False, force_build=False, verbose=False):
@@ -672,7 +694,8 @@ def launch(name, rest, force_build=False, verbose=False, diagnostics=None, shell
 
     def compose_run(args, stream=False, **kwargs):
         if args[:1] == ['run']:
-            return subprocess.run([*compose, *args], env=env, **kwargs)
+            progress_args = [] if verbose else ['--progress=quiet']
+            return subprocess.run([*compose, *progress_args, *args], env=env, **kwargs)
         kwargs.pop('check', None)
         if stream:
             process = subprocess.Popen([*compose, *args], env=env, stdout=subprocess.PIPE,

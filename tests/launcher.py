@@ -1004,13 +1004,13 @@ if sys.argv[1:2] == ['display-message']:
         self.assertEqual(calls, [])
 
     # --- interactive selection ----------------------------------------------
-    def pick(self, keys, until=b'gamma', args=()):
+    def pick(self, keys, until=b'gamma', args=(), env=None, full=False):
         """Drive the selector under a pseudo-terminal; return (screen, exit code, calls)."""
         self.calls.unlink(missing_ok=True)
         pid, fd = pty.fork()
         if pid == 0:
             os.chdir(self.cwd)
-            os.execve(str(self.link), [str(self.link), *args], self.env())
+            os.execve(str(self.link), [str(self.link), *args], self.env(**(env or {})))
         screen = b''
 
         def read(until=None, wait=5):
@@ -1051,7 +1051,7 @@ if sys.argv[1:2] == ['display-message']:
         os.close(fd)
         calls = ([json.loads(line) for line in self.calls.read_text().splitlines()]
                  if self.calls.exists() else [])
-        return initial, os.waitstatus_to_exitcode(status), calls
+        return (screen if full else initial), os.waitstatus_to_exitcode(status), calls
 
     def selector_profiles(self):
         self.profile('gamma', proxy='socks5://u:p@203.0.113.3:1080')
@@ -1065,6 +1065,8 @@ if sys.argv[1:2] == ['display-message']:
         self.assertEqual(self.run_box('--default', 'agy', 'beta')[0].returncode, 0)
         screen, code, calls = self.pick([b'q'])
         text = screen.decode()
+        self.assertTrue(screen.startswith(b'\x1b[?25l'), screen)
+        self.assertFalse(screen.endswith(b'\r\n'), screen)
         self.assertLess(text.index('alpha'), text.index('beta'))
         self.assertLess(text.index('beta'), text.index('gamma'))
         self.assertIn('agy', text)
@@ -1074,11 +1076,12 @@ if sys.argv[1:2] == ['display-message']:
         self.assertEqual(len(rows), 4, rows)
         clean_rows = []
         for row in rows:
-            plain = re.sub(r'\x1b\[[0-9;]*[A-Za-z]', '', row).lstrip('\r')
+            plain = re.sub(r'\x1b\[[0-9;]*[A-Za-z]', '', row).strip('\r')
             self.assertFalse(plain.startswith('>'), plain)
             clean_rows.append(plain)
-        # Uniform width across all rows.
+        # Uniform width across all rows, matching min(max(len(title), longest + 2), cols).
         self.assertEqual(len({len(r) for r in clean_rows}), 1, clean_rows)
+        self.assertEqual(len(clean_rows[0]), 80, clean_rows)
         # The first profile is highlighted with blue background + bright white text, and [default] markers appear.
         self.assertRegex(rows[0], r'\x1b\[44;97m[^\n]*alpha[^\n]*\[default\][^\n]*\x1b\[0m')
         self.assertIn('[default]', rows[1])
@@ -1191,9 +1194,107 @@ if sys.argv[1:2] == ['display-message']:
                 except OSError:
                     pass
         self.assertIn('ai-box-p7', self.final_run(self.read_calls())['argv'])
-        # Never draws more rows than the terminal has: the frame stays within 6 lines.
+        # Never draws more rows than the terminal has: wrapped 2-line title leaves 3 visible rows (max 2A).
         self.assertNotIn(b'\x1b[8A', screen)
-        self.assertIn(b'\x1b[3A', screen)
+        self.assertNotIn(b'\x1b[3A', screen)
+        self.assertIn(b'\x1b[2A', screen)
+
+    def test_selector_highlight_width_wide_narrow_and_other_menus(self):
+        main_title = 'Select a profile (↑/↓, Ctrl+P/N, j/k; Enter starts, s shell, p proxies, d default, Esc/q cancels)'
+        shell_title = 'Select a profile for shell (↑/↓, Ctrl+P/N, j/k; Enter starts bash, Esc/q cancels)'
+        self.selector_profiles()
+        self.assertEqual(self.run_box('--default', 'claude', 'alpha')[0].returncode, 0)
+
+        # Wide terminal: bar width matches title width when title is wider than any row.
+        for args, title in (((), main_title), (('--shell',), shell_title)):
+            with self.subTest(args=args):
+                screen, code, _ = self.pick([b'q'], args=args, env={'COLUMNS': '120', 'LINES': '24'})
+                self.assertEqual(code, 1)
+                rows = [line for line in screen.decode().split('\r\n')
+                        if any(n in line for n in ('alpha', 'beta', 'gamma'))]
+                self.assertEqual(len(rows), 3, rows)
+                match = re.search(r'\x1b\[44;97m([^\x1b]+)\x1b\[0m', rows[0])
+                self.assertIsNotNone(match, rows[0])
+                self.assertTrue(match.group(1).startswith(' ') and match.group(1).endswith(' '), repr(match.group(1)))
+                plain = [re.sub(r'\x1b\[\??[0-9;]*[A-Za-z]', '', r).strip('\r') for r in rows]
+                self.assertEqual({len(r) for r in plain}, {len(title)}, plain)
+
+        # Wide terminal where longest row + 2 exceeds the title length.
+        long_name = 'x' * 75
+        self.profile(long_name, proxy='socks5://u:p@203.0.113.4:1080')
+        screen, code, _ = self.pick([b'q'], until=long_name.encode(), args=('--shell',),
+                                    env={'COLUMNS': '120', 'LINES': '24'})
+        self.assertEqual(code, 1)
+        rows = [line for line in screen.decode().split('\r\n')
+                if any(n in line for n in ('alpha', 'beta', 'gamma', long_name))]
+        plain = [re.sub(r'\x1b\[\??[0-9;]*[A-Za-z]', '', r).strip('\r') for r in rows]
+        self.assertEqual(len(plain), 4, plain)
+        # Longest formatted row (alpha: 75-char name col + "  claude  NL  [default]") is 98 chars -> bar width 100 > 83.
+        self.assertEqual({len(r) for r in plain}, {100}, plain)
+
+        # Narrow/mobile terminal: wrapped title (ceil(97 / 35) = 3 lines) leaves 10 - 3 - 1 = 6 single-line rows.
+        for env_file in self.profiles.glob('*.env'):
+            env_file.unlink()
+        for index in range(8):
+            self.profile(f'p{index}', proxy=f'socks5://u:p@203.0.113.{index + 1}:1080')
+        screen, code, _ = self.pick([b'j', b'q'], until=b'p5', full=True, env={'COLUMNS': '35', 'LINES': '10'})
+        self.assertEqual(code, 1)
+        text = screen.decode()
+        first_frame = text.split('\x1b[5A')[0]
+        rows = [line for line in first_frame.split('\r\n') if re.search(r'\bp[0-7]\b', line)]
+        self.assertEqual(len(rows), 6, rows)
+        for row in rows:
+            plain = re.sub(r'\x1b\[\??[0-9;]*[A-Za-z]', '', row).strip('\r')
+            self.assertEqual(len(plain), 35, repr(plain))
+            self.assertTrue(plain.startswith(' ') and plain.endswith(' '), repr(plain))
+        self.assertIn(b'\x1b[5A', screen)
+        self.assertNotIn(b'\x1b[6A', screen)
+        self.assertNotIn(b'\x1b[7A', screen)
+
+    def test_selector_cursor_hide_parking_and_restore(self):
+        self.selector_profiles()
+
+        screen, code, calls = self.pick([b'q'], full=True)
+        self.assertEqual(code, 1)
+        self.assertEqual(calls, [])
+        self.assertTrue(screen.startswith(b'\x1b[?25l'), screen)
+        self.assertNotIn(b'\r\n\x1b[2A', screen)
+        self.assertTrue(screen.endswith(b'\r\x1b[2A\x1b[2B\r\n\x1b[?25h'), screen)
+
+        screen, code, _ = self.pick([b'j', b'q'], full=True)
+        self.assertEqual(code, 1)
+        self.assertTrue(screen.endswith(b'\r\x1b[1A\x1b[1B\r\n\x1b[?25h'), screen)
+
+        screen, code, calls = self.pick([b'j', b'j', b'\r'], full=True)
+        self.assertEqual(code, 37)
+        self.assertIn('ai-box-gamma', self.final_run(calls)['argv'])
+        self.assertIn(b'\x1b[0m\r\r\n\x1b[?25h\rChecking proxy', screen)
+        self.assertNotIn(b'\x1b[0B', screen)
+
+        for env_file in self.profiles.glob('*.env'):
+            env_file.unlink()
+        self.profile('only')
+        screen, code, _ = self.pick([b'q'], until=b'only', full=True)
+        self.assertEqual(code, 1)
+        self.assertTrue(screen.startswith(b'\x1b[?25l'), screen)
+        self.assertNotIn(b'\x1b[0A', screen)
+        self.assertNotIn(b'\x1b[0B', screen)
+        self.assertTrue(screen.endswith(b'\r\r\n\x1b[?25h'), screen)
+
+    def test_compose_run_uses_progress_quiet_unless_verbose(self):
+        self.profile('work')
+        for label, runner in (
+            ('non-tty', lambda: self.run_box('work')[1]),
+            ('shell', lambda: self.run_box('--shell', 'work')[1]),
+            ('tty', lambda: self.run_pty(['work'])[2]),
+        ):
+            with self.subTest(mode=label):
+                argv = self.final_run(runner())['argv']
+                self.assertEqual(argv[argv.index('run') - 1], '--progress=quiet', argv)
+        for flags in (('--verbose', 'work'), ('--verbose', '--shell', 'work')):
+            with self.subTest(flags=flags):
+                _, calls = self.run_box(*flags)
+                self.assertNotIn('--progress=quiet', self.final_run(calls)['argv'])
 
     def test_selector_cancel(self):
         self.selector_profiles()
