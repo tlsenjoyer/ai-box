@@ -37,7 +37,14 @@ if 'inspect' in argv: print(os.environ.get('FAKE_INSPECT', ''))
 if 'image' in argv and 'inspect' in argv:
     if os.environ.get('FAKE_IMAGES') == 'missing' and not any('"build"' in line for line in open(os.environ['CALLS'])): sys.exit(1)
     print('sha256:fake-image')
-if 'run' in argv: time.sleep(float(os.environ.get('FAKE_RUN_DELAY', '0')))
+if 'run' in argv:
+    print(os.environ.get('FAKE_AGENT_OUTPUT', ''))
+    time.sleep(float(os.environ.get('FAKE_RUN_DELAY', '0')))
+if os.environ.get('FAKE_DOCKER_CHATTER') and any(command in argv for command in ('build', 'up')):
+    print('ordinary Docker output')
+if os.environ.get('FAKE_DOCKER_ERROR') and any(command in argv for command in ('config', 'build', 'up')):
+    print(os.environ['FAKE_DOCKER_ERROR'], file=sys.stderr)
+    sys.exit(42)
 sys.exit(41 if 'build' in argv and os.environ.get('FAKE_BUILD_FAIL') == '1' else 37 if 'run' in argv else 0)
 ''' % (WATCH,)
 
@@ -164,6 +171,71 @@ class Launcher(unittest.TestCase):
         self.assertEqual(run['env']['AGENT'], 'claude')
         self.assertIn(str(ROOT / 'docker-compose.yml'), run['argv'])
 
+    def test_quiet_launch_hides_docker_chatter_and_keeps_agent_status(self):
+        self.profile('work', EXPECTED_EXIT_COUNTRY='NL')
+        result, _ = self.run_box('work', '--flag', 'value with spaces', FAKE_DOCKER_CHATTER='1')
+        self.assertEqual(result.returncode, 37)
+        self.assertNotIn('ordinary Docker output', result.stdout + result.stderr)
+        self.assertIn('work', result.stdout)
+        self.assertIn('claude', result.stdout)
+        self.assertIn('NL', result.stdout)
+        self.assertIn('expected', result.stdout)
+
+    def test_verbose_is_before_profile_and_shows_docker_output_without_changing_args(self):
+        self.profile('work')
+        result, calls = self.run_box('--verbose', 'work', '--flag', 'value with spaces',
+                                     FAKE_DOCKER_CHATTER='1')
+        self.assertEqual(result.returncode, 37)
+        self.assertIn('ordinary Docker output', result.stdout + result.stderr)
+        self.assertEqual(self.final_run(calls)['argv'][-4:], ['agent', 'claude', '--flag', 'value with spaces'])
+
+    def test_docker_failure_reports_stage_and_redacts_proxy_credentials(self):
+        self.profile('work', proxy='socks5://private-user:private-password@203.0.113.1:1080')
+        result, _ = self.run_box('work', FAKE_DOCKER_ERROR='failed socks5://private-user:private-password@203.0.113.1:1080')
+        self.assertEqual(result.returncode, 42)
+        self.assertIn('failed', result.stderr)
+        self.assertNotIn('private-password', result.stdout + result.stderr)
+        self.assertNotIn('private-user', result.stdout + result.stderr)
+
+    def test_verbose_docker_failure_also_redacts_proxy_credentials(self):
+        self.profile('work', proxy='socks5://private-user:private-password@203.0.113.1:1080')
+        result, _ = self.run_box('--verbose', 'work', FAKE_DOCKER_ERROR='failed socks5://private-user:private-password@203.0.113.1:1080')
+        self.assertEqual(result.returncode, 42)
+        self.assertIn('failed', result.stderr)
+        self.assertNotIn('private-password', result.stdout + result.stderr)
+        self.assertNotIn('private-user', result.stdout + result.stderr)
+
+    def test_tty_launch_updates_progress_and_prints_ready_line_before_agent(self):
+        self.profile('work', EXPECTED_EXIT_COUNTRY='NL')
+        self.calls.unlink(missing_ok=True)
+        pid, fd = pty.fork()
+        if pid == 0:
+            os.chdir(self.cwd)
+            os.execve(str(self.link), [str(self.link), 'work', '--flag', 'kept'],
+                      self.env(FAKE_AGENT_OUTPUT='agent started', FAKE_RUN_DELAY='0.2'))
+        screen = bytearray()
+        deadline = time.time() + 15
+        while time.time() < deadline:
+            ready, _, _ = select.select([fd], [], [], 0.1)
+            if ready:
+                try:
+                    screen.extend(os.read(fd, 65536))
+                except OSError:
+                    break
+            done, status = os.waitpid(pid, os.WNOHANG)
+            if done:
+                self.assertEqual(os.waitstatus_to_exitcode(status), 37)
+                break
+        else:
+            os.kill(pid, 9)
+            os.waitpid(pid, 0)
+            self.fail('profile launch did not complete')
+        text = screen.decode(errors='replace')
+        self.assertIn('\r', text)
+        self.assertIn('Ready: profile work, agent claude, expected country NL, gateway ready', text)
+        self.assertLess(text.index('gateway ready'), text.index('agent started'))
+        self.assertEqual(self.final_run(self.read_calls())['argv'][-3:], ['claude', '--flag', 'kept'])
+
     def test_build_is_skipped_after_success_and_forced_by_option(self):
         self.profile('work')
         first, calls = self.run_box('work')
@@ -172,6 +244,10 @@ class Launcher(unittest.TestCase):
         result, calls = self.run_box('work')
         self.assertEqual(result.returncode, 37, result.stderr)
         self.assertFalse([c for c in calls if 'build' in c['argv']])
+        result, calls = self.run_box('--verbose', 'work')
+        self.assertEqual(result.returncode, 37, result.stderr)
+        self.assertFalse([c for c in calls if 'build' in c['argv']])
+        self.assertIn('skipping build', result.stdout + result.stderr)
         result, calls = self.run_box('--build', 'work')
         self.assertEqual(result.returncode, 37, result.stderr)
         self.assertEqual(len([c for c in calls if 'build' in c['argv']]), 1)
