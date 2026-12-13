@@ -15,7 +15,9 @@ ROOT = Path(__file__).resolve().parents[1]
 
 class Handler(http.server.BaseHTTPRequestHandler):
     body = b''
+    user_agents = []
     def do_GET(self):
+        self.user_agents.append(self.headers.get('User-Agent', ''))
         self.send_response(200)
         self.end_headers()
         self.wfile.write(self.body)
@@ -45,6 +47,7 @@ class SubscriptionCLI(unittest.TestCase):
     def test_import_sanitizes_provider_policy_and_stores_url_privately(self):
         result = self.run_box('--import-subscription', 'work', self.url)
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(Handler.user_agents[-1], 'mihomo')
         path = self.config / 'ai-box' / 'proxies.json'
         catalog = json.loads(path.read_text())
         self.assertEqual(catalog['subscriptions']['work']['nodes']['alpha']['type'], 'socks5')

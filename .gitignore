@@ -3,3 +3,5 @@
 *.pcap
 *.pcapng
 __pycache__/
+
+/mihomo-sub.txt
