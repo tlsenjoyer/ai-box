@@ -23,6 +23,6 @@ test "$(status api.anthropic.com)" != REFUSED || { echo 'FAIL: api.anthropic.com
 test "$(status notsentry.io)" != REFUSED || { echo 'FAIL: sibling domain refused'; exit 1; }
 # An empty list refuses nothing.
 kill "$resolver"; wait "$resolver" 2>/dev/null || true
-BLOCKED_DOMAINS= python3 /usr/local/bin/gateway-config.py
+BLOCKED_DOMAINS='' python3 /usr/local/bin/gateway-config.py
 test ! -s /run/blocked-domains.conf
 echo 'PASS: blocked domains and subdomains get REFUSED; other names, including a sibling domain, are not refused; empty list blocks nothing'
