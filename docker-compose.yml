@@ -12,6 +12,10 @@ services:
     security_opt: [no-new-privileges:true]
     # Containers joined with network_mode: service: take over this hostname.
     hostname: ${BOX_HOSTNAME:?Start using ai-box}
+    # Recreate on explicit selection changes, keeping same-name refreshes for the next restart.
+    labels:
+      ai-box.proxy-source: ${PROXY_SUBSCRIPTION:-}
+      ai-box.proxy-node: ${PROXY_NODE:-}
     environment:
       HOST_PORTS: ${HOST_PORTS:-}
       BLOCKED_DOMAINS: ${BLOCKED_DOMAINS:-}

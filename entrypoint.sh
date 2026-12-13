@@ -38,8 +38,6 @@ add rule inet ai_guard output tcp dport 53 counter drop
 # The country probe must traverse the same chain before the lease opens.
 add rule inet ai_guard output meta skuid 65532 oifname "tun0" ip daddr 1.1.1.1 tcp dport 443 accept
 add rule inet ai_guard output oifname "tun0" meta l4proto @country_allowed counter accept
-# The country probe must traverse the same chain before the lease opens.
-add rule inet ai_guard output meta skuid 65532 oifname "tun0" ip daddr 1.1.1.1 tcp dport 443 accept
 add rule inet ai_guard output oifname "tun0" meta l4proto tcp reject with tcp reset
 add rule inet ai_guard output counter drop
 add rule inet ai_guard input meta nfproto ipv6 counter drop
