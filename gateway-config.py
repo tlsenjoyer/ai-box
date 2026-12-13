@@ -96,7 +96,14 @@ def intermediate_proxy(env):
     if not path:
         return None
     try:
-        document = json.loads(Path(path).read_text())
+        path = Path(path)
+        # With DAC_OVERRIDE dropped, only the host file owner can read the 0600 bind mount.
+        uid = os.geteuid()
+        os.seteuid(path.stat().st_uid)
+        try:
+            document = json.loads(path.read_text())
+        finally:
+            os.seteuid(uid)
         nodes = document['proxies']
         if set(document) != {'proxies'} or not isinstance(nodes, list) or len(nodes) > 1:
             raise ValueError
