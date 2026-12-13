@@ -25,6 +25,8 @@ USAGE = '''usage:
   ai-box PROFILE [ARGS...]     start the profile; ARGS go to its agent
   ai-box PROFILE --import-sessions [ARGS...]   (Claude Code profiles only)
   ai-box --new PROFILE AGENT   create a profile from the template (AGENT: claude or agy)
+  ai-box --import-subscription NAME URL   import or replace a Mihomo subscription
+  ai-box --update-subscription NAME       refresh a saved subscription
   ai-box --down PROFILE        stop the profile's gateway and network; volumes are kept
   ai-box --ports               show active and waiting port forwards of all running profiles'''
 
@@ -239,6 +241,23 @@ def print_ports():
     return 0
 
 
+def subscription_command(name, url=None):
+    import proxies
+    try:
+        removed = (proxies.import_subscription(name, url) if url is not None
+                   else proxies.update_subscription(name))
+    except ValueError as error:
+        die(str(error))
+    print(f'subscription {name} imported')
+    if removed:
+        assigned = [(profile, values) for profile, values in profiles.load_all().items()
+                    if values.get('PROXY_SUBSCRIPTION') == name and values.get('PROXY_NODE') in removed]
+        for profile, values in assigned:
+            print(f'warning: profile {profile} uses removed node {values["PROXY_NODE"]} from subscription {name}',
+                  file=sys.stderr)
+    return 0
+
+
 def running_proxy_ip(compose, env):
     """Address the already-running gateway is pinned to, if any (never printed)."""
     ids = subprocess.run([*compose, 'ps', '-q', 'vpn-gateway'], capture_output=True, text=True, env=env).stdout.split()
@@ -403,6 +422,14 @@ def main(argv):
         if len(args) != 1:
             die('usage: ai-box --ports')
         return print_ports()
+    if args[0] == '--import-subscription':
+        if len(args) != 3:
+            die('usage: ai-box --import-subscription NAME URL')
+        return subscription_command(args[1], args[2])
+    if args[0] == '--update-subscription':
+        if len(args) != 2:
+            die('usage: ai-box --update-subscription NAME')
+        return subscription_command(args[1])
     if args[0] == '--down':
         if len(args) != 2:
             die('usage: ai-box --down PROFILE')
