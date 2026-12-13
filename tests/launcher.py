@@ -1555,6 +1555,41 @@ if sys.argv[1:2] == ['display-message']:
                 _, calls = self.run_box(*flags)
                 self.assertNotIn('--progress=quiet', self.final_run(calls)['argv'])
 
+    def test_ssh_agent_forwarding(self):
+        ssh_dir = self.home / '.ssh'
+        ssh_dir.mkdir(parents=True, exist_ok=True)
+        outside = self.tmp / 'agent'
+        outside.mkdir()
+
+        def bind_socket(path):
+            sock = socket.socket(socket.AF_UNIX)
+            sock.bind(str(path))
+            self.addCleanup(sock.close)
+            return path
+
+        inside = bind_socket(ssh_dir / 'agent.sock')
+        self.profile('work', MOUNTS='~/.ssh:/home/agent/.ssh')
+        result, calls = self.run_box('work', SSH_AUTH_SOCK=str(inside))
+        self.assertEqual(result.returncode, 37, result.stderr)
+        run = self.final_run(calls)
+        self.assertIn('SSH_AUTH_SOCK=/home/agent/.ssh/agent.sock', run['argv'])
+        self.assertNotIn(f'{inside}:/run/ai-box-ssh-agent.sock', self.run_mounts(run))
+
+        loose = bind_socket(outside / 'agent.1')
+        self.profile('work', MOUNTS='~/.ssh:/home/agent/.ssh:ro')
+        result, calls = self.run_box('work', SSH_AUTH_SOCK=str(loose))
+        self.assertEqual(result.returncode, 37, result.stderr)
+        run = self.final_run(calls)
+        self.assertIn(f'{loose}:/run/ai-box-ssh-agent.sock', self.run_mounts(run))
+        self.assertIn('SSH_AUTH_SOCK=/run/ai-box-ssh-agent.sock', run['argv'])
+
+        (outside / 'plain').write_text('not a socket')
+        for value in ('', str(outside / 'missing'), str(outside / 'plain')):
+            with self.subTest(sock=value):
+                result, calls = self.run_box('work', SSH_AUTH_SOCK=value)
+                self.assertEqual(result.returncode, 37, result.stderr)
+                self.assertFalse(any('SSH_AUTH_SOCK' in a for a in self.final_run(calls)['argv']))
+
     def test_x11_clipboard_forwarding(self):
         self.profile('work')
         x11_dir = self.tmp / 'x11'

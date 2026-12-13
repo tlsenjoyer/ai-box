@@ -83,6 +83,20 @@ def x11_clipboard_args(env):
     return args
 
 
+def ssh_agent_args(env, mounts):
+    """Return Compose run args that expose the host ssh-agent through SSH_AUTH_SOCK when it is a socket."""
+    sock = env.get('SSH_AUTH_SOCK', '').strip()
+    if not sock or not _is_socket(sock):
+        return []
+    sock = os.path.realpath(sock)
+    # A socket inside a writable mounted tree keeps working after the host agent restarts at the same path.
+    for host_path, container_path, mode in mounts:
+        base = os.path.realpath(host_path)
+        if mode == 'rw' and os.path.commonpath([base, sock]) == base:
+            return ['-e', f'SSH_AUTH_SOCK={os.path.join(container_path, os.path.relpath(sock, base))}']
+    return ['-v', f'{sock}:/run/ai-box-ssh-agent.sock', '-e', 'SSH_AUTH_SOCK=/run/ai-box-ssh-agent.sock']
+
+
 @contextlib.contextmanager
 def tmux_window_title(title, enabled):
     """Temporarily set the tmux window name and restore its name and automatic-rename on exit."""
@@ -831,13 +845,14 @@ def launch(name, rest, force_build=False, verbose=False, diagnostics=None, shell
             seen_targets.add(target_key)
             mount_args.extend(['-v', f'{host_path}:{container_path}:{mode}'])
         clipboard_args = x11_clipboard_args(os.environ)
+        agent_socket_args = ssh_agent_args(os.environ, [m for m in mounts if os.path.exists(m[0])])
         run_flags = [] if interactive else ['-T']
         command = ['bash', *rest] if shell else [AGENT_COMMAND[agent], *rest]
         old = signal.signal(signal.SIGINT, signal.SIG_IGN)  # the agent owns Ctrl+C
         try:
             title = f'{name} (sh)' if shell else name
             with tmux_window_title(title, enabled=interactive and diagnostics is None):
-                return run(['run', '--rm', '--no-deps', *run_flags, *mount_args, *clipboard_args, *import_args, 'agent', *command]).returncode
+                return run(['run', '--rm', '--no-deps', *run_flags, *mount_args, *clipboard_args, *agent_socket_args, *import_args, 'agent', *command]).returncode
         finally:
             signal.signal(signal.SIGINT, old)
     except subprocess.CalledProcessError as error:
