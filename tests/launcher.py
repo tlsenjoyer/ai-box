@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Public-entry tests: run `ai-box` with a fake `docker` (and `curl`) in PATH."""
 import json
+import hashlib
 import os
 from pathlib import Path
 import pty
@@ -30,11 +31,14 @@ if 'config' in argv and '--format' in argv:
             env[key.strip()] = value.strip().strip("'")
     if os.environ.get('FAKE_PROXY'):
         env['SOCKS5_PROXY'] = os.environ['FAKE_PROXY']
-    print(json.dumps({'services': {'vpn-gateway': {'environment': env}}}))
+    print(json.dumps({'services': {'vpn-gateway': {'environment': env, 'image': 'ai-box-vpn-gateway', 'build': {'context': '.', 'dockerfile': 'Dockerfile.gateway'}}, 'agent': {'image': 'ai-box-agent', 'build': {'context': '.', 'dockerfile': 'Dockerfile.agent', 'args': {'HOST_UID': os.environ.get('HOST_UID', '1000'), 'HOST_GID': os.environ.get('HOST_GID', '1000')}}}}}))
 if 'ps' in argv: print('gateway-id')
 if 'inspect' in argv: print(os.environ.get('FAKE_INSPECT', ''))
+if 'image' in argv and 'inspect' in argv:
+    if os.environ.get('FAKE_IMAGES') == 'missing' and not any('"build"' in line for line in open(os.environ['CALLS'])): sys.exit(1)
+    print('sha256:fake-image')
 if 'run' in argv: time.sleep(float(os.environ.get('FAKE_RUN_DELAY', '0')))
-sys.exit(37 if 'run' in argv else 0)
+sys.exit(41 if 'build' in argv and os.environ.get('FAKE_BUILD_FAIL') == '1' else 37 if 'run' in argv else 0)
 ''' % (WATCH,)
 
 
@@ -159,6 +163,30 @@ class Launcher(unittest.TestCase):
         self.assertEqual(run['env']['WORKSPACE_DIR'], str(self.cwd))
         self.assertEqual(run['env']['AGENT'], 'claude')
         self.assertIn(str(ROOT / 'docker-compose.yml'), run['argv'])
+
+    def test_build_is_skipped_after_success_and_forced_by_option(self):
+        self.profile('work')
+        first, calls = self.run_box('work')
+        self.assertEqual(first.returncode, 37, first.stderr)
+        self.assertEqual(len([c for c in calls if 'build' in c['argv']]), 1)
+        result, calls = self.run_box('work')
+        self.assertEqual(result.returncode, 37, result.stderr)
+        self.assertFalse([c for c in calls if 'build' in c['argv']])
+        result, calls = self.run_box('--build', 'work')
+        self.assertEqual(result.returncode, 37, result.stderr)
+        self.assertEqual(len([c for c in calls if 'build' in c['argv']]), 1)
+
+    def test_build_retries_after_failure_and_when_an_image_is_missing(self):
+        self.profile('work')
+        result, calls = self.run_box('work', FAKE_BUILD_FAIL='1')
+        self.assertEqual(result.returncode, 41)
+        self.assertEqual(len([c for c in calls if 'build' in c['argv']]), 1)
+        result, calls = self.run_box('work')
+        self.assertEqual(result.returncode, 37, result.stderr)
+        self.assertEqual(len([c for c in calls if 'build' in c['argv']]), 1)
+        result, calls = self.run_box('work', FAKE_IMAGES='missing')
+        self.assertEqual(result.returncode, 37, result.stderr)
+        self.assertEqual(len([c for c in calls if 'build' in c['argv']]), 1)
 
     def test_compose_project_override_binds_old_volumes(self):
         self.profile('work', COMPOSE_PROJECT='claude-box')
