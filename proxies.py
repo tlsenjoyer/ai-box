@@ -5,7 +5,6 @@ import os
 from pathlib import Path
 import re
 import tempfile
-from uuid import UUID
 from urllib.parse import parse_qsl, unquote, urlsplit
 from urllib.request import Request, urlopen
 
@@ -13,8 +12,6 @@ import yaml
 
 import profiles
 
-def _catalog_path():
-    return profiles.config_dir() / 'proxies.json'
 PROXY_TYPES = {'ss', 'socks5', 'http', 'vmess', 'vless', 'trojan', 'hysteria2', 'wireguard',
                'ssh', 'snell', 'tuic', 'anytls', 'mieru', 'hysteria'}
 PROXY_FIELDS = {'name', 'type', 'server', 'port', 'username', 'password', 'cipher', 'uuid', 'alterId',
@@ -40,9 +37,13 @@ NESTED_FIELDS = {'path', 'headers', 'host', 'mode', 'service-name', 'servername'
 DOMAIN_RE = profiles._gateway_config().DOMAIN_RE
 
 
+def _catalog_path():
+    return profiles.config_dir() / 'proxies.json'
+
+
 def _valid_name(value):
     return (isinstance(value, str) and 0 < len(value) <= 128 and value == value.strip()
-            and not any(ord(char) < 32 or ord(char) == 127 for char in value))
+            and value.isprintable())
 
 
 def _catalog():
@@ -144,7 +145,7 @@ def _validated_nodes(items):
         if not isinstance(kind, str) or kind not in PROXY_TYPES:
             raise ValueError('unsupported proxy type')
         host, port = item.get('server'), item.get('port')
-        if not isinstance(host, str) or not host or len(host) > 253 or any(c.isspace() for c in host):
+        if not isinstance(host, str) or len(host) > 253 or not DOMAIN_RE.fullmatch(host.lower()):
             raise ValueError('invalid proxy server')
         if not isinstance(port, int) or isinstance(port, bool) or not 1 <= port <= 65535:
             raise ValueError('invalid proxy port')
@@ -152,6 +153,15 @@ def _validated_nodes(items):
                     'trojan': ('password',), 'hysteria2': ('password',), 'wireguard': ('private-key',)}
         if any(not item.get(field) for field in required.get(kind, ())):
             raise ValueError('proxy is missing required parameters')
+        for field in ('username', 'password', 'cipher', 'uuid', 'sni', 'servername', 'network', 'flow'):
+            if field in item and not isinstance(item[field], str):
+                raise ValueError('invalid proxy parameter')
+        for field in ('tls', 'udp', 'skip-cert-verify'):
+            if field in item and not isinstance(item[field], bool):
+                raise ValueError('invalid proxy option')
+        if kind in ('vless', 'vmess') and not re.fullmatch(
+                r'[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}', item['uuid'], re.I):
+            raise ValueError('invalid proxy UUID')
         clean = {key: _scalar(value) for key, value in item.items() if key in PROXY_FIELDS}
         clean.update(name=name, type=kind, server=host, port=port)
         nodes[name] = clean
@@ -167,7 +177,7 @@ def _share_link(line):
     uri = urlsplit(line)
     if (uri.scheme not in ('vless', 'hysteria2') or uri.path not in ('', '/')
             or uri.netloc.count('@') != 1 or not uri.username or uri.password is not None
-            or not uri.hostname or not DOMAIN_RE.fullmatch(uri.hostname)):
+            or not uri.hostname):
         raise ValueError
     credential = unquote(uri.username, errors='strict')
     node = dict(name=unquote(uri.fragment, errors='strict'), type=uri.scheme,
@@ -182,7 +192,7 @@ def _share_link(line):
     if not credential.isprintable():
         raise ValueError
     if uri.scheme == 'vless':
-        if (str(UUID(credential)) != credential.lower() or options.pop('encryption', 'none') != 'none'
+        if (options.pop('encryption', 'none') != 'none'
                 or options.pop('type', 'tcp') != 'tcp'):
             raise ValueError
         node.update(uuid=credential, network='tcp')
