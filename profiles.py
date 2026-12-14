@@ -37,7 +37,7 @@ def settings(name='NAME'):
     return [
         Setting('AGENT', 'Agent of this profile: claude (Claude Code) or agy (Antigravity CLI).', required=True),
         Setting('SOCKS5_PROXY', 'This profile\'s SOCKS5 proxy: socks5://user:pass@host:port. Quote values with $ or #. '
-                'Use an IPv4 address to avoid a DoH lookup of the name (see README).', value=''),
+                'Use an IPv4 address to avoid a DoH lookup of the name (see docs/privacy.md).', value=''),
         Setting('SOCKS5_HOST', 'Legacy split form, used only when SOCKS5_PROXY is empty (IPv4 only).'),
         Setting('SOCKS5_PORT', 'Legacy split form: port.'),
         Setting('SOCKS5_USER', 'Legacy split form: user.'),

@@ -1,0 +1,80 @@
+# Агенты и инструменты в контейнере
+
+## Claude Code
+
+В образе стоит официальный Claude Code и [ClawGod](https://github.com/0Chencc/clawgod). ClawGod не гарантирует анонимность и не скрывает от модели содержимое проектов. Claude Code обновляется пересборкой образа.
+
+В контейнере (пользователь `agent`, домашний том `agent-home`) есть Docker CLI, Go, Node, npm, pnpm и `mise`. Java и другие рантаймы ставятся через `mise` по требованию проекта:
+
+```bash
+mise use java@temurin-21
+./gradlew test
+```
+
+Агент коммитит от имени и email из вашего `git config` на хосте. Чтобы войти в GitHub отдельным аккаунтом, откройте shell контейнера (`ai-box --shell ИМЯ`) и выполните `gh auth login --with-token`, передав токен через stdin.
+
+**Копирование выделения мышью.** Ядро WSL2 называется `…-microsoft-standard-WSL2`, поэтому Claude Code в контейнере считает, что работает в WSL, и копирует выделенный текст через `powershell.exe`. В образе вместо него лежит `powershell-clipboard.sh`: он пропускает только два вызова Claude Code (`Set-Clipboard` и `Get-Clipboard -Raw`), а на всё остальное отвечает, что PowerShell недоступен. Эти вызовы через мост хоста (`host-bridge.py`, инструмент `clipboard`) выполняет Windows PowerShell хоста с теми же фиксированными скриптами. Только так скопированное попадает в журнал буфера обмена Windows (Win+V): текст, пришедший через синхронизацию буфера X11/WSLg, в журнал не записывается. Если мост недоступен, используется `xclip` на проброшенном X11/WSLg (см. «Antigravity CLI» ниже). Если после обновления Claude Code копирование снова пропало, сверьте строки скриптов в `tests/integrations.py` с новой версией.
+
+**Цвета терминала.** При интерактивном запуске `ai-box` передаёт в контейнер `TERM`, `COLORTERM`, `TERM_PROGRAM`, `TERM_PROGRAM_VERSION`, `WT_SESSION` и `VTE_VERSION` хоста. Без них Docker ставит `TERM=xterm`, агенты переходят на 16 цветов, и, например, маскот Claude Code становится базовым зелёным цветом терминала. Если для `TERM` хоста в образе нет terminfo, entrypoint заменяет его на `xterm-256color`.
+
+## Antigravity CLI
+
+Профиль с `AGENT=agy` запускает Antigravity CLI в том же образе. Импорт сессий для него не поддерживается.
+
+- **Вход и телеметрия** — см. [README](../README.md#antigravity-cli).
+- **Вставка скриншотов.** Если на хосте доступен локальный сокет X11/WSLg (`/tmp/.X11-unix/X*` или `/mnt/wslg/.X11-unix/X0`), `ai-box` автоматически пробрасывает его и переменную `DISPLAY` в контейнер (где установлен `xclip`), чтобы вставка изображений из буфера обмена Windows работала в CLI-агентах.
+- **Обновление.** Версия зафиксирована в `Dockerfile.agent` (`AGY_VERSION`, `AGY_URL`, `AGY_SHA512`). Новые значения возьмите из [манифеста](https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_amd64.json) и пересоберите образ.
+
+## Windows Orca
+
+Команда `orca` в контейнере вызывает Orca, установленную в Windows. Если установок несколько, перед запуском задайте `AI_BOX_ORCA` с Linux-путём к `orca.exe`. Новый проект сначала зарегистрируйте: `orca repo add --path /home/user/dev/проект`.
+
+Чтобы запускать `ai-box` из самой Orca (в режиме терминала — через нужный профиль и его выходной прокси):
+
+1. Назначьте профиль по умолчанию для агента: `ai-box --default agy ИМЯ` (или клавишей `d` в меню `ai-box`).
+2. В настройках агента Orca укажите `Command: ai-box-agy` (или `ai-box-claude`), а в `Arguments` оставьте только флаги самого агента (например, `--dangerously-skip-permissions`).
+3. При неинтерактивных вызовах без TTY `ai-box` не печатает баннер `Ready:` в `stdout`, отключает PTY (`-T`) и при запуске из домашнего каталога хоста использует `/workspace` без его монтирования.
+
+**Ограничения интеграции с Orca (по коду Orca и ADR 0002):**
+
+- Для Antigravity CLI (`ai-box-agy`) настройка `Command` применяется только в режиме **терминала** Orca. Встроенный чат (Native Chat), обнаружение моделей и индикатор квот (Usage Gauge) в самой Orca игнорируют `Command` (`ignoreAgentCommandSetting: true`) и запускают хостовый `agy` напрямую, предварительно проверяя хостовый токен `~/.gemini/antigravity-cli/antigravity-oauth-token`.
+- Для Claude Code (`ai-box-claude`) Native Chat (`claude-sdk`) учитывает настроенный `Command`, а индикатор квот Orca читает каталоги хоста `~/.claude` напрямую.
+- Токены OAuth и **состояние агента** профилей намеренно не копируются на хост или в Windows ради UI Orca ([ADR 0002](adr/0002-profile-isolation.md)).
+
+## Старые сессии Claude Code
+
+Сессию, начатую на хосте или в Windows, можно один раз скопировать в профиль и продолжить там:
+
+```bash
+cd ~/dev/проект
+ai-box ИМЯ --import-sessions --resume UUID   # первый раз
+ai-box ИМЯ --resume UUID                     # дальше
+```
+
+Исходная история не меняется, синхронизации обратно нет.
+
+## MCP
+
+Готовых MCP нет. Добавляйте их внутри профиля, например `ai-box ИМЯ mcp add --transport http NAME https://YOUR-MCP-ENDPOINT`. Токены храните вне проектов и Git.
+
+## Остановка и shell
+
+```bash
+ai-box --down ИМЯ    # авторизация, сессии и кеши сохраняются
+```
+
+Shell в свежем контейнере профиля (работает и без запущенной сессии агента):
+
+```bash
+ai-box --shell ИМЯ
+ai-box --shell           # выбор профиля в меню
+```
+
+Shell в уже работающем контейнере из другого терминала:
+
+```bash
+docker ps --filter label=com.docker.compose.project=ai-box-ИМЯ --filter label=com.docker.compose.service=agent
+docker exec -it CONTAINER_ID bash
+```
+
+Не делайте `docker compose down --volumes`: это удалит авторизацию и сессии профиля.
