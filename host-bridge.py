@@ -90,6 +90,14 @@ def open_route(host, port, proxy):
         raise
 
 
+def close_quietly(remote):
+    """Wake the reader blocked on `remote`; the session may already have closed it."""
+    try:
+        remote.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass
+
+
 def connect_ssh(conn, args):
     proxy = None
     if len(args) == 4 and args[0] == '--http-proxy':
@@ -127,7 +135,7 @@ def connect_ssh(conn, args):
                     remote.sendall(data)
                 remote.shutdown(socket.SHUT_WR)
             except (OSError, EOFError, ValueError):
-                remote.shutdown(socket.SHUT_RDWR)
+                close_quietly(remote)
 
         threading.Thread(target=send_input, daemon=True).start()
         while data := remote.recv(65536):
