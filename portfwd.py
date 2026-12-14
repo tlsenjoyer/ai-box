@@ -83,8 +83,9 @@ def set_parent_death_signal(signum):
 
 
 class Bridge:
-    def __init__(self, container, state_path, parent_pid=None):
+    def __init__(self, container, state_path, parent_pid=None, skip=()):
         self.container = container
+        self.skip = set(skip)  # the profile's own loopback services, such as host MCP listeners
         self.state_path = Path(state_path)
         self.parent_pid = parent_pid
         self.listeners = {}  # port -> asyncio server
@@ -158,7 +159,7 @@ class Bridge:
                 self.gateway_ip = None
                 raise OSError('gateway has no address yet')
         wanted = listening_ports(await loop.run_in_executor(None, self.docker, 'exec', self.container,
-                                                            'ss', '-H', '-ltn'))
+                                                            'ss', '-H', '-ltn')) - self.skip
         for port in set(self.listeners) - wanted:
             self.listeners.pop(port).close()
         for port in set(self.waiting) - wanted:
@@ -193,8 +194,8 @@ class Bridge:
                 self._lock_fd = None
 
 
-def run_bridge(container, state_path, parent_pid=None):
-    bridge = Bridge(container, state_path, parent_pid=parent_pid)
+def run_bridge(container, state_path, parent_pid=None, skip=()):
+    bridge = Bridge(container, state_path, parent_pid=parent_pid, skip=skip)
     loop = asyncio.new_event_loop()
     task = loop.create_task(bridge.run())
     for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
@@ -227,11 +228,12 @@ def main(argv):
     bridge.add_argument('--container', required=True)
     bridge.add_argument('--state', required=True)
     bridge.add_argument('--parent-pid', type=int, default=None)
+    bridge.add_argument('--skip', type=int, action='append', default=[], help='a port never to forward')
     args = parser.parse_args(argv[1:])
     if args.command == 'relay':
         asyncio.run(run_relay())
     else:
-        run_bridge(args.container, args.state, parent_pid=args.parent_pid)
+        run_bridge(args.container, args.state, parent_pid=args.parent_pid, skip=args.skip)
     return 0
 
 

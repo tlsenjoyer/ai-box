@@ -114,7 +114,7 @@ RUN printf 'Host *\n    ProxyCommand /usr/local/bin/host-connect %%h %%p\n' > /e
 COPY session-import.py /usr/local/lib/ai-box/session-import.py
 COPY host-bridge.py /usr/local/lib/ai-box/host-bridge.py
 RUN chmod +x /usr/local/lib/ai-box/host-bridge.py \
-    && for tool in host-connect ping orca; do ln -sf /usr/local/lib/ai-box/host-bridge.py /usr/local/bin/$tool; done \
+    && for tool in host-connect host-mcp ping orca; do ln -sf /usr/local/lib/ai-box/host-bridge.py /usr/local/bin/$tool; done \
     && ln -sf /usr/local/lib/ai-box/host-bridge.py /usr/local/lib/ai-box/clipboard
 RUN rm -f /etc/localtime && cp /usr/share/zoneinfo/Etc/UTC /etc/localtime
 COPY powershell-clipboard.sh /usr/local/bin/powershell.exe

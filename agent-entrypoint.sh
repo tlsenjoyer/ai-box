@@ -14,4 +14,12 @@ fi
 if [[ -d /run/session-import ]]; then
     python3 /usr/local/lib/ai-box/session-import.py --install /run/session-import
 fi
+# Host MCP servers that speak HTTP expect 127.0.0.1:PORT, so serve each one there through host-mcp.
+# Sessions of one profile share this port; a session that finds it taken retries until it frees up.
+for entry in ${HOST_MCP_PORTS:-}; do
+    (while :; do
+        socat "TCP-LISTEN:${entry#*=},bind=127.0.0.1,reuseaddr,fork" "EXEC:host-mcp ${entry%%=*}" 2>/dev/null
+        sleep 2
+    done) &
+done
 exec "$@"

@@ -409,11 +409,20 @@ def pin_intermediate_proxy(node):
     return node
 
 
-def start_port_forwarder(name, gateway_id):
+def host_mcp_ports():
+    """{name: port} for host MCP servers the agent reaches at 127.0.0.1:PORT (see host-bridge.py)."""
+    spec = importlib.util.spec_from_file_location('host_bridge', INFRA / 'host-bridge.py')
+    bridge = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(bridge)
+    return {name: target for name, (kind, target) in bridge.host_mcp_servers().items() if kind == 'port'}
+
+
+def start_port_forwarder(name, gateway_id, skip=()):
     """Forward ports the profile starts listening on to the host loopback for the length of the session."""
     return subprocess.Popen(
         [sys.executable, str(INFRA / 'portfwd.py'), 'bridge', '--container', gateway_id,
-         '--state', str(ports_state_file(name)), '--parent-pid', str(os.getpid())],
+         '--state', str(ports_state_file(name)), '--parent-pid', str(os.getpid()),
+         *(arg for port in skip for arg in ('--skip', str(port)))],
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
@@ -746,6 +755,11 @@ def launch(name, rest, force_build=False, verbose=False, diagnostics=None, shell
         mounts = profiles.parse_mounts(env['MOUNTS'])
     except ValueError as error:
         die(f'{error} (in {profile_file})')
+    try:
+        mcp_ports = host_mcp_ports()
+    except (OSError, ValueError) as error:
+        die(str(error))
+    env['HOST_MCP_PORTS'] = ' '.join(f'{name}={port}' for name, port in sorted(mcp_ports.items()))
 
     bridge_dir = Path(tempfile.mkdtemp(prefix='ai-box-host.'))
     env['HOST_BRIDGE_DIR'] = str(bridge_dir)
@@ -861,7 +875,7 @@ def launch(name, rest, force_build=False, verbose=False, diagnostics=None, shell
         progress('Starting gateway')
         run(['up', '-d', '--wait', 'vpn-gateway'], check=True)
         gateway_id = run(['ps', '-q', 'vpn-gateway'], stdout=subprocess.PIPE, text=True, check=True).stdout.split()[0]
-        forwarder = start_port_forwarder(name, gateway_id)
+        forwarder = start_port_forwarder(name, gateway_id, mcp_ports.values())
         if tty:
             sys.stderr.write('\r\x1b[K')
         if interactive:

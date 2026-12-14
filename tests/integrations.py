@@ -232,6 +232,91 @@ class Integrations(unittest.TestCase):
                 server.terminate()
                 server.wait(timeout=5)
 
+    def test_host_mcp_reaches_only_listed_endpoints(self):
+        with tempfile.TemporaryDirectory() as raw:
+            tmp = Path(raw)
+
+            def echo(listener):
+                def serve():
+                    while True:
+                        try:
+                            remote, _ = listener.accept()
+                        except OSError:
+                            return
+                        with remote:
+                            while data := remote.recv(65536):
+                                remote.sendall(b'echo:' + data)
+                threading.Thread(target=serve, daemon=True).start()
+                return listener
+
+            unix = socket.socket(socket.AF_UNIX)
+            unix.bind(str(tmp / 'stdio.sock'))
+            unix.listen(4)
+            tcp = socket.socket()
+            tcp.bind(('127.0.0.1', 0))
+            tcp.listen(4)
+            unlisted = socket.socket()
+            unlisted.bind(('127.0.0.1', 0))
+            unlisted.listen(4)
+            for listener in (unix, tcp, unlisted):
+                echo(listener)
+            (tmp / 'ai-box').mkdir()
+            (tmp / 'ai-box' / 'host-mcp.json').write_text(json.dumps({
+                'stdio': {'unix': str(tmp / 'stdio.sock')}, 'web': {'port': tcp.getsockname()[1]}}))
+            path = str(tmp / 'control.sock')
+            server = subprocess.Popen(['python3', str(ROOT / 'host-bridge.py'), '--serve', path],
+                                      env={**os.environ, 'XDG_CONFIG_HOME': raw})
+            try:
+                for _ in range(100):
+                    if Path(path).exists():
+                        break
+                    time.sleep(.01)
+
+                def call(args):
+                    with socket.socket(socket.AF_UNIX) as conn:
+                        conn.settimeout(5)
+                        conn.connect(path)
+                        request = json.dumps(dict(tool='mcp', args=args, cwd=raw)).encode()
+                        conn.sendall(struct.pack('!I', len(request)) + request + b'{"jsonrpc":"2.0"}\n')
+                        conn.shutdown(socket.SHUT_WR)
+                        stream = conn.makefile('rb')
+                        output = {b'O': b'', b'E': b'', b'X': b''}
+                        while not output[b'X']:
+                            kind = stream.read(1)
+                            output[kind] += stream.read(struct.unpack('!I', stream.read(4))[0])
+                        return output
+
+                for name in ('stdio', 'web'):
+                    with self.subTest(name=name):
+                        self.assertEqual(call([name]), {b'O': b'echo:{"jsonrpc":"2.0"}\n', b'E': b'', b'X': b'0'})
+                for args in (['missing'], [str(unlisted.getsockname()[1])], ['stdio', 'web'], []):
+                    with self.subTest(args=args):
+                        self.assertEqual(call(args)[b'X'], b'1')
+            finally:
+                server.terminate()
+                server.wait(timeout=5)
+                for listener in (unix, tcp, unlisted):
+                    listener.close()
+
+    def test_host_mcp_config_validation(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location('host_bridge', ROOT / 'host-bridge.py')
+        bridge = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(bridge)
+        with tempfile.TemporaryDirectory() as raw:
+            path = Path(raw) / 'host-mcp.json'
+            self.assertEqual(bridge.host_mcp_servers(path), {})
+            path.write_text('{"telegram": {"port": 8765}, "remnawave": {"unix": "/run/user/1000/r.sock"}}')
+            self.assertEqual(bridge.host_mcp_servers(path),
+                             {'telegram': ('port', 8765), 'remnawave': ('unix', '/run/user/1000/r.sock')})
+            for bad in ('[]', '{"Bad Name": {"port": 1}}', '{"x": {"port": 53}}', '{"x": {"port": true}}',
+                        '{"x": {"unix": "relative.sock"}}', '{"x": {"port": 1, "unix": "/a"}}',
+                        '{"x; rm": {"port": 1}}'):
+                with self.subTest(bad=bad):
+                    path.write_text(bad)
+                    with self.assertRaises(ValueError):
+                        bridge.host_mcp_servers(path)
+
     def test_session_copy_and_retry(self):
         with tempfile.TemporaryDirectory() as raw:
             tmp = Path(raw)

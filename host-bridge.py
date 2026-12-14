@@ -5,6 +5,7 @@ import getopt
 import ipaddress
 import os
 from pathlib import Path
+import re
 import shutil
 import signal
 import socket
@@ -13,7 +14,7 @@ import subprocess
 import sys
 import threading
 
-TOOLS = {'connect', 'ping', 'orca', 'clipboard'}
+TOOLS = {'connect', 'ping', 'orca', 'clipboard', 'mcp'}
 # Writing through Windows PowerShell, unlike the WSLg X11 clipboard sync, puts copies into Win+V history.
 CLIPBOARD_SCRIPTS = {
     'set': '[Console]::InputEncoding = [Text.Encoding]::UTF8; Set-Clipboard -Value ([Console]::In.ReadToEnd())',
@@ -21,6 +22,37 @@ CLIPBOARD_SCRIPTS = {
 }
 WINDOWS_POWERSHELL = '/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe'
 CHILDREN = set()
+MCP_NAME = re.compile(r'[a-z0-9][a-z0-9_-]{0,63}')
+RESERVED_PORTS = {53, 17080}  # the profile's resolver and port-forwarding relay
+
+
+def host_mcp_path(environ=os.environ):
+    base = environ.get('XDG_CONFIG_HOME') or str(Path.home() / '.config')
+    return Path(base) / 'ai-box' / 'host-mcp.json'
+
+
+def host_mcp_servers(path=None):
+    """Host MCP endpoints the host owner allows: {name: ('unix', path) or ('port', number)}."""
+    path = path or host_mcp_path()
+    try:
+        raw = json.loads(Path(path).read_text())
+    except FileNotFoundError:
+        return {}
+    if not isinstance(raw, dict):
+        raise ValueError(f'{path}: expected an object of named servers')
+    servers = {}
+    for name, entry in raw.items():
+        if not MCP_NAME.fullmatch(name) or not isinstance(entry, dict) or len(entry) != 1:
+            raise ValueError(f'{path}: {name!r} needs a lowercase name and exactly one of "unix" or "port"')
+        kind, value = next(iter(entry.items()))
+        if kind == 'unix' and isinstance(value, str) and os.path.isabs(value):
+            servers[name] = ('unix', value)
+        elif (kind == 'port' and isinstance(value, int) and not isinstance(value, bool)
+              and 1 <= value <= 65535 and value not in RESERVED_PORTS):
+            servers[name] = ('port', value)
+        else:
+            raise ValueError(f'{path}: {name!r} needs an absolute "unix" path or a "port" other than 53 and 17080')
+    return servers
 
 
 def ping_args(args, resolve=False):
@@ -143,6 +175,34 @@ def connect_ssh(conn, args):
         frame(conn, b'X', b'0')
 
 
+def connect_mcp(conn, args):
+    """Pipe bytes to one host MCP endpoint listed in the host's own allowlist."""
+    if len(args) != 1:
+        raise ValueError('mcp takes one server name')
+    kind, target = host_mcp_servers()[args[0]]
+    if kind == 'unix':
+        remote = socket.socket(socket.AF_UNIX)
+        remote.settimeout(15)
+        remote.connect(target)
+    else:
+        remote = socket.create_connection(('127.0.0.1', target), timeout=15)
+    with remote:
+        remote.settimeout(None)
+
+        def send_input():
+            try:
+                while data := conn.recv(65536):
+                    remote.sendall(data)
+                remote.shutdown(socket.SHUT_WR)
+            except OSError:
+                close_quietly(remote)
+
+        threading.Thread(target=send_input, daemon=True).start()
+        while data := remote.recv(65536):
+            frame(conn, b'O', data)
+        frame(conn, b'X', b'0')
+
+
 def handle(conn):
     process = None
     try:
@@ -159,6 +219,9 @@ def handle(conn):
             raise ValueError('invalid host command')
         if tool == 'connect':
             connect_ssh(conn, args)
+            return
+        if tool == 'mcp':
+            connect_mcp(conn, args)
             return
         binary = shutil.which(tool)
         if tool == 'orca':
@@ -291,5 +354,5 @@ if __name__ == '__main__':
     if sys.argv[1:2] == ['--serve']:
         serve(sys.argv[2])
     else:
-        tool = 'connect' if Path(sys.argv[0]).name == 'host-connect' else Path(sys.argv[0]).name
+        tool = {'host-connect': 'connect', 'host-mcp': 'mcp'}.get(Path(sys.argv[0]).name, Path(sys.argv[0]).name)
         raise SystemExit(client('/run/ai-box-host/control.sock', tool, sys.argv[1:]))

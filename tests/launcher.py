@@ -21,7 +21,7 @@ ROOT = Path(__file__).resolve().parents[1]
 WATCH = ['WORKSPACE_DIR', 'SOCKS5_RESOLVED_IP', 'BOX_HOSTNAME', 'GIT_AUTHOR_NAME',
          'GIT_AUTHOR_EMAIL', 'GIT_COMMITTER_NAME', 'GIT_COMMITTER_EMAIL', 'TZ', 'BOX_LOCALE',
          'BLOCKED_DOMAINS', 'HOST_PORTS', 'AGENT', 'EXPECTED_EXIT_COUNTRY',
-         'PROFILE_PROXY_CONFIG', 'DOCKER_BUILDKIT', 'COMPOSE_DOCKER_CLI_BUILD']
+         'PROFILE_PROXY_CONFIG', 'DOCKER_BUILDKIT', 'COMPOSE_DOCKER_CLI_BUILD', 'HOST_MCP_PORTS']
 FAKE_DOCKER = '''#!/usr/bin/env python3
 import json, os, sys, time
 argv = sys.argv[1:]
@@ -805,6 +805,28 @@ if sys.argv[1:2] == ['display-message']:
         self.assertTrue(all('gateway-id' in argv for argv in bridge_calls), bridge_calls)
         # Nothing survives the session: the per-profile state file is gone.
         self.assertFalse(list(self.state.rglob('ports.json')))
+
+    def test_host_mcp_ports_reach_the_agent_and_bad_config_stops_the_launch(self):
+        self.profile('work')
+        self.assertEqual(self.final_run(self.run_box('work')[1])['env']['HOST_MCP_PORTS'], '')
+        config = self.config / 'ai-box' / 'host-mcp.json'
+        config.write_text('{"telegram": {"port": 8765}, "remnawave": {"unix": "/run/user/1/r.sock"}}')
+        self.assertEqual(self.final_run(self.run_box('work')[1])['env']['HOST_MCP_PORTS'], 'telegram=8765')
+        config.write_text('{"telegram": {"port": 53}}')
+        result, calls = self.run_box('work')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('host-mcp.json', result.stderr)
+        self.assertFalse([c for c in calls if c['argv'][-1:] == ['claude']])
+
+    def test_port_bridge_skips_host_mcp_listeners(self):
+        if str(ROOT) not in sys.path:
+            sys.path.insert(0, str(ROOT))
+        import asyncio
+        import portfwd
+        bridge = portfwd.Bridge('gw', self.state / 'skip.json', skip=[8765])
+        bridge.docker = lambda *args: '172.18.0.2\n' if args[0] == 'inspect' else 'LISTEN 0 5 127.0.0.1:8765 0.0.0.0:*\n'
+        asyncio.run(bridge.poll())
+        self.assertEqual((bridge.listeners, bridge.waiting), ({}, {}))
 
     def test_concurrent_port_bridges_do_not_race_or_clobber_state(self):
         if str(ROOT) not in sys.path:
