@@ -4,7 +4,7 @@ import json
 import getopt
 import ipaddress
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import shutil
 import signal
@@ -13,6 +13,8 @@ import struct
 import subprocess
 import sys
 import threading
+import time
+import uuid
 
 TOOLS = {'connect', 'ping', 'orca', 'clipboard', 'mcp'}
 # Writing through Windows PowerShell, unlike the WSLg X11 clipboard sync, puts copies into Win+V history.
@@ -73,6 +75,167 @@ def ping_args(args, resolve=False):
         if value:
             result.append(value)
     return [*result, '-n', target]
+
+
+class Refused(ValueError):
+    """A request the bridge rejects with a message the agent can act on."""
+
+
+BRIDGE_DIR = None
+CONTAINER_BRIDGE_DIR = PurePosixPath('/run/ai-box-host')
+MAX_COPY = 300 * 1024 * 1024
+FILE_FLAG = re.compile(r'(?:^|-)(?:file|files|path|dir|attach|download)$')  # Drive's --folder is not a path
+# A JSON string literal, a Windows drive or WSL UNC path, or an absolute POSIX path.
+OUTPUT_PATH = re.compile(r'"(?:[^"\\\n]|\\.)*"'
+                         r'|(?<![\w\\])[A-Za-z]:\\[^\r\n"\'<>|*?]*'
+                         r'|\\\\wsl(?:\.localhost|\$)\\[^\r\n"\'<>|*?]*'
+                         r'|(?<![\w.~:/-])/[^\s"\'<>|]+')
+
+
+def mounts(environ=os.environ):
+    """[(host_path, container_path)] of the profile's mounted directories, from ai-box."""
+    return [(PurePosixPath(host), PurePosixPath(container))
+            for host, container, *_ in json.loads(environ.get('AI_BOX_MOUNTS') or '[]')]
+
+
+def targets_paired_server(args):
+    """True when the command goes to a paired Orca server (in WSL here), which sees Linux paths."""
+    for index, arg in enumerate(args):
+        name, eq, value = arg.partition('=')
+        if name not in ('--environment', '--pairing-code'):
+            continue
+        if not eq:
+            value = args[index + 1] if index + 1 < len(args) else ''
+        if name == '--pairing-code' or value != 'local':
+            return True
+    return False
+
+
+def within(path, base):
+    return path == base or base in path.parents
+
+
+class OrcaPaths:
+    """Translate paths between the container and the host's Orca, both ways."""
+
+    def __init__(self, mounts, bridge_dir, windows, distro=None):
+        self.mounts = sorted(mounts, key=lambda m: len(str(m[1])), reverse=True)
+        self.bridge_dir = bridge_dir
+        self.windows = windows
+        self.distro = distro or os.environ.get('WSL_DISTRO_NAME', '')
+        self.started = time.time()
+
+    # Container -> host, for arguments.
+    def host_of(self, container):
+        path = PurePosixPath(os.path.normpath(container))
+        for host, inside in self.mounts:
+            if within(path, inside):
+                return host / path.relative_to(inside)
+        return None
+
+    def for_orca(self, host):
+        if not self.windows:
+            return str(host)
+        parts = host.parts
+        if len(parts) > 2 and parts[1] == 'mnt' and re.fullmatch(r'[a-z]', parts[2]):
+            return parts[2].upper() + ':\\' + '\\'.join(parts[3:])
+        return '\\\\wsl.localhost\\' + self.distro + str(host).replace('/', '\\')
+
+    def argument(self, value, required):
+        prefix = 'path:' if value.startswith('path:/') else ''
+        raw = value[len(prefix):]
+        if not raw.startswith('/'):
+            return value
+        host = self.host_of(raw)
+        if host is None:
+            if required or prefix:
+                raise Refused(f'{raw} is not in a mounted directory; Orca runs on the host and cannot see it. '
+                              'Put the file in a project directory.')
+            return value  # Not a file: an XPath selector, a URL path, page text.
+        return prefix + self.for_orca(host)
+
+    def arguments(self, args):
+        result = []
+        for index, arg in enumerate(args):
+            name, eq, value = arg.partition('=')
+            if arg.startswith('--') and eq:
+                result.append(name + '=' + self.flag_value(args, name, value))
+            elif index and args[index - 1].startswith('--') and '=' not in args[index - 1]:
+                result.append(self.flag_value(args, args[index - 1], arg))
+            else:
+                result.append(self.argument(arg, False))
+        return result
+
+    def flag_value(self, args, flag, value):
+        if FILE_FLAG.search(flag[2:]) and args[:1] != ['cookie']:  # a cookie's --path is a URL path
+            return ','.join(self.argument(part, True) for part in value.split(','))
+        return self.argument(value, False)
+
+    # Host -> container, for output.
+    def host_path(self, text):
+        """A host Linux path for a path Orca printed, or None."""
+        if re.match(r'[A-Za-z]:\\', text):
+            return PurePosixPath('/mnt', text[0].lower(), *filter(None, text[3:].split('\\')))
+        match = re.match(r'\\\\wsl(?:\.localhost|\$)\\([^\\]+)(\\.*)?$', text)
+        if match:
+            if match[1].lower() != self.distro.lower():
+                return None
+            return PurePosixPath('/', *filter(None, (match[2] or '').split('\\')))
+        return PurePosixPath(text) if text.startswith('/') else None
+
+    def container_path(self, host):
+        """Where the agent finds a host path: its mount, or a fresh copy in the bridge directory."""
+        for mounted, inside in sorted(self.mounts, key=lambda m: len(str(m[0])), reverse=True):
+            if within(host, mounted):
+                return str(inside / host.relative_to(mounted))
+        if not self.bridge_dir or not os.path.isfile(host):
+            return None
+        stat = os.stat(host)
+        if stat.st_mtime < self.started - 2:
+            return None  # Only files this command produced, not paths it merely mentions.
+        if stat.st_size > MAX_COPY:
+            raise Refused(f'{host.name} is larger than {MAX_COPY >> 20} MB and was not copied into the container; '
+                          'save it into a project directory instead (for example with --path).')
+        files = self.bridge_dir / 'files'
+        files.mkdir(exist_ok=True)
+        target = files / f'{uuid.uuid4().hex[:8]}-{host.name}'
+        shutil.copyfile(host, target)
+        return str(CONTAINER_BRIDGE_DIR / 'files' / target.name)
+
+    def resolve(self, text):
+        """Container path for printed text that names an existing host path, trying shorter prefixes."""
+        ends = [len(text)] + [i for i in range(len(text) - 1, 0, -1)
+                              if text[i].isspace() or text[i] in ',;)]']
+        for end in ends:
+            candidate = text[:end].rstrip('.:,;')
+            host = self.host_path(candidate)
+            if host and os.path.exists(host):
+                mapped = self.container_path(host)
+                return (mapped, len(candidate)) if mapped else None
+        return None
+
+    def output(self, line):
+        """(line with host paths replaced, notes for the agent's stderr)."""
+        notes = []
+
+        def replace(match):
+            token = match[0]
+            quoted = token.startswith('"')
+            try:
+                text = json.loads(token) if quoted else token
+                resolved = self.resolve(text) if isinstance(text, str) else None
+            except Refused as note:
+                notes.append(f'ai-box: {note}\n'.encode())
+                return token
+            except (ValueError, OSError):
+                return token
+            if not resolved:
+                return token
+            replaced = resolved[0] + text[resolved[1]:]
+            return json.dumps(replaced, ensure_ascii=False) if quoted else replaced
+
+        text = OUTPUT_PATH.sub(replace, line.decode(errors='surrogateescape'))
+        return text.encode(errors='surrogateescape'), b''.join(notes)
 
 
 def receive(stream, count):
@@ -224,23 +387,15 @@ def handle(conn):
             connect_mcp(conn, args)
             return
         binary = shutil.which(tool)
+        paths = None
         if tool == 'orca':
             binary = os.environ.get('AI_BOX_ORCA')
             if not binary:
                 candidates = list(Path('/mnt/c/Users').glob('*/AppData/Local/Programs/orca/resources/bin/orca.exe'))
                 binary = str(candidates[0]) if len(candidates) == 1 else None
-            if binary and str(binary).lower().endswith('.exe'):
-                # Windows Orca owns projects; translate public Linux path selectors.
-                translated = []
-                for index, arg in enumerate(args):
-                    prefix = 'path:' if arg.startswith('path:/') else ''
-                    path = arg[len(prefix):]
-                    if (index and args[index - 1] in ('--path', '--worktree', '--repo', '--parent-worktree')
-                            and path.startswith('/') and (prefix or args[index - 1] == '--path')):
-                        path = subprocess.check_output(['wslpath', '-w', path], text=True).strip()
-                        arg = prefix + path
-                    translated.append(arg)
-                args = translated
+            if binary:
+                paths = OrcaPaths(mounts(), BRIDGE_DIR, windows=str(binary).lower().endswith('.exe') and not targets_paired_server(args))
+                args = paths.arguments(args)
         if tool == 'ping':
             args = ping_args(args)
         if tool == 'clipboard':
@@ -256,14 +411,33 @@ def handle(conn):
         CHILDREN.add(process)
         lock = threading.Lock()
 
+        def send(kind, data):
+            with lock:
+                frame(conn, kind, data)
+
+        def send_rewritten(kind, line):
+            text, notes = paths.output(line)
+            send(kind, text)
+            if notes:
+                send(b'E', notes)
+
         def output(pipe, kind):
-            while data := pipe.read1(65536):
-                try:
-                    with lock:
-                        frame(conn, kind, data)
-                except OSError:
-                    process.terminate()
-                    return
+            pending = b''
+            try:
+                while data := pipe.read1(65536):
+                    if not paths:
+                        send(kind, data)
+                        continue
+                    # Host paths are rewritten per line so streaming commands still stream.
+                    pending += data
+                    lines = pending.splitlines(keepends=True)
+                    pending = lines.pop() if not lines[-1].endswith(b'\n') and len(lines[-1]) < 1 << 20 else b''
+                    for line in lines:
+                        send_rewritten(kind, line)
+                if pending:
+                    send_rewritten(kind, pending)
+            except OSError:
+                process.terminate()
 
         def input_data():
             try:
@@ -284,9 +458,10 @@ def handle(conn):
         for reader in readers:
             reader.join()
         frame(conn, b'X', str(code if code >= 0 else 128 - code).encode())
-    except (OSError, ValueError, KeyError, EOFError, getopt.GetoptError, subprocess.SubprocessError):
+    except (OSError, ValueError, KeyError, EOFError, getopt.GetoptError, subprocess.SubprocessError) as error:
         try:
-            frame(conn, b'E', b'Host integration failed\n')
+            message = f'ai-box: {error}\n' if isinstance(error, Refused) else 'Host integration failed\n'
+            frame(conn, b'E', message.encode())
             frame(conn, b'X', b'1')
         except OSError:
             pass
@@ -308,6 +483,8 @@ def serve(path):
         raise SystemExit(0)
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
+    global BRIDGE_DIR
+    BRIDGE_DIR = Path(path).parent
     os.umask(0o077)
     with socket.socket(socket.AF_UNIX) as server:
         server.bind(path + '.pending')

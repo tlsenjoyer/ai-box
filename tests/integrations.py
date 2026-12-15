@@ -317,6 +317,97 @@ class Integrations(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         bridge.host_mcp_servers(path)
 
+    def test_orca_path_translation(self):
+        import importlib.util
+        from pathlib import PurePosixPath as P
+        spec = importlib.util.spec_from_file_location('host_bridge', ROOT / 'host-bridge.py')
+        bridge = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(bridge)
+        with tempfile.TemporaryDirectory() as raw:
+            tmp = Path(raw)
+            (tmp / 'dev/proj').mkdir(parents=True)
+            (tmp / 'bridge').mkdir()
+            shot = tmp / 'Temp/shot one.png'
+            shot.parent.mkdir()
+            shot.write_bytes(b'png')
+            old = tmp / 'Temp/old.txt'
+            old.write_text('mentioned, not produced')
+            os.utime(old, (0, 0))
+            paths = bridge.OrcaPaths([(P(tmp / 'dev'), P('/home/user/dev'))], tmp / 'bridge',
+                                     windows=True, distro='arch')
+            unc = chr(92) * 2 + 'wsl.localhost' + chr(92) + 'arch' + str(tmp).replace('/', chr(92))
+            self.assertEqual(paths.arguments(['upload', '--files', '/home/user/dev/proj/a,/home/user/dev/proj/b',
+                                              '--selector', '/html/body', '--worktree', 'path:/home/user/dev/proj']),
+                             ['upload', '--files', unc + r'\dev\proj\a,' + unc + r'\dev\proj\b',
+                              '--selector', '/html/body', '--worktree', 'path:' + unc + r'\dev\proj'])
+            self.assertEqual(paths.arguments(['cookie', 'set', '--path', '/api']), ['cookie', 'set', '--path', '/api'])
+            for refused in (['download', '--path', '/tmp/x.png'], ['--body-file=/tmp/x'], ['--worktree', 'path:/tmp']):
+                with self.subTest(refused=refused), self.assertRaises(bridge.Refused):
+                    paths.arguments(refused)
+            self.assertEqual(bridge.OrcaPaths([(P(tmp / 'dev'), P('/home/user/dev'))], None, windows=False)
+                             .arguments(['--path', '/home/user/dev/proj']), ['--path', str(tmp / 'dev/proj')])
+            self.assertTrue(bridge.targets_paired_server(['tab', 'list', '--environment', 'archlinux (WSL)']))
+            self.assertFalse(bridge.targets_paired_server(['tab', 'list', '--environment=local']))
+
+            text, notes = paths.output(f'Saved to {unc}{chr(92)}Temp{chr(92)}shot one.png (png)\n'.encode())
+            self.assertRegex(text.decode(), r'^Saved to /run/ai-box-host/files/\w{8}-shot one\.png \(png\)\n$')
+            self.assertEqual((tmp / 'bridge/files' / text.decode().split('/')[-1][:-7]).read_bytes(), b'png')
+            text, _ = paths.output((json.dumps({'path': str(shot), 'selector': '/html/body'}) + '\n').encode())
+            self.assertTrue(json.loads(text)['path'].startswith('/run/ai-box-host/files/'))
+            line = f'see {tmp}/dev/proj, {old} and https://x.io/a or and/or\n'
+            self.assertEqual(paths.output(line.encode())[0].decode(),
+                             f'see /home/user/dev/proj, {old} and https://x.io/a or and/or\n')
+            bridge.MAX_COPY = 1
+            line = json.dumps({'path': str(shot)}).encode()
+            text, notes = paths.output(line)
+            self.assertEqual(text, line)
+            self.assertIn(b'larger than', notes)
+
+    def test_orca_output_through_bridge(self):
+        with tempfile.TemporaryDirectory() as raw:
+            tmp = Path(raw)
+            project = tmp / 'project'
+            project.mkdir()
+            fake = tmp / 'orca'
+            fake.write_text(f'#!/bin/sh\necho "$@"\nprintf x > {tmp}/made.png\necho "{{\\"path\\": \\"{tmp}/made.png\\"}}"\n')
+            fake.chmod(0o755)
+            path = str(tmp / 'control.sock')
+            env = {**os.environ, 'AI_BOX_ORCA': str(fake),
+                   'AI_BOX_MOUNTS': json.dumps([[str(project), '/home/user/dev/project', 'rw']])}
+            server = subprocess.Popen(['python3', str(ROOT / 'host-bridge.py'), '--serve', path], env=env)
+            try:
+                for _ in range(100):
+                    if Path(path).exists():
+                        break
+                    time.sleep(.01)
+
+                def run(args):
+                    with socket.socket(socket.AF_UNIX) as conn:
+                        conn.settimeout(5)
+                        conn.connect(path)
+                        request = json.dumps(dict(tool='orca', args=args, cwd='/')).encode()
+                        conn.sendall(struct.pack('!I', len(request)) + request)
+                        conn.shutdown(socket.SHUT_WR)
+                        stream = conn.makefile('rb')
+                        output = {b'O': b'', b'E': b'', b'X': b''}
+                        while not output[b'X']:
+                            kind = stream.read(1)
+                            output[kind] += stream.read(struct.unpack('!I', stream.read(4))[0])
+                        return output
+
+                output = run(['upload', '--files', '/home/user/dev/project/a.txt'])
+                lines = output[b'O'].decode().splitlines()
+                self.assertEqual(lines[0], f'upload --files {project}/a.txt')
+                copied = json.loads(lines[1])['path']
+                self.assertTrue(copied.startswith('/run/ai-box-host/files/'))
+                self.assertEqual((tmp / 'files' / Path(copied).name).read_text(), 'x')
+                output = run(['download', '--path', '/tmp/outside.png'])
+                self.assertEqual(output[b'X'], b'1')
+                self.assertIn(b'not in a mounted directory', output[b'E'])
+            finally:
+                server.terminate()
+                server.wait(timeout=5)
+
     def test_session_copy_and_retry(self):
         with tempfile.TemporaryDirectory() as raw:
             tmp = Path(raw)
