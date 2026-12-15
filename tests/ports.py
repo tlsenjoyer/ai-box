@@ -80,13 +80,17 @@ def listening_on_host(port):
 
 
 class Gateway:
-    def __init__(self, test, host_ports=''):
+    def __init__(self, test, host_ports='', router=None):
         self.name = f'ai-box-ports-{uuid.uuid4().hex[:8]}'
         self.tmp = Path(tempfile.mkdtemp(prefix='ai-box-ports.'))
         self.state = self.tmp / 'ports.json'
+        command = [IMAGE]
+        if router:
+            command = ['--entrypoint', 'sh', IMAGE, '-ec',
+                       'ip route replace default via "$1" dev eth0; exec /usr/local/bin/entrypoint.sh', 'sh', router]
         docker('run', '-d', '--name', self.name, *DOCKER_RUN,
                '-e', 'SOCKS5_PROXY=socks5://test:test@203.0.113.1:1080', '-e', 'EXPECTED_EXIT_COUNTRY=',
-               '-e', f'HOST_PORTS={host_ports}', '-e', 'TZ=UTC', IMAGE)
+               '-e', f'HOST_PORTS={host_ports}', '-e', 'TZ=UTC', *command)
         test.addCleanup(self.close)
         eventually(lambda: self.exec('test', '-f', '/run/relay.pid', check=False).returncode == 0,
                    what='gateway start')
@@ -232,20 +236,25 @@ class PortForwarding(unittest.TestCase):
         self.assertEqual(neighbour.returncode, 0, 'a neighbouring container reached the relay port')
 
     def test_host_ports_are_closed_by_default_and_open_only_when_listed(self):
-        listed, unlisted = free_port(), free_port()
-        servers = []
+        # A disposable router keeps host firewall policy out of both positive and negative checks.
+        listed, unlisted = 8001, 8002
+        host = docker('run', '-d', '--entrypoint', 'python3', IMAGE, '-c',
+                      'import socket, sys, time; '
+                      'servers = [socket.create_server(("", int(p))) for p in sys.argv[1:]]; time.sleep(60)',
+                      str(listed), str(unlisted)).stdout.strip()
+        self.addCleanup(docker, 'rm', '-f', host)
+        router = docker('inspect', '-f', '{{.NetworkSettings.Networks.bridge.IPAddress}}', host).stdout.strip()
         for port in (listed, unlisted):
-            server = socket.socket()
-            server.bind(('0.0.0.0', port))
-            server.listen(4)
-            servers.append(server)
-            self.addCleanup(server.close)
+            eventually(lambda: f':{port} ' in docker('exec', host, 'ss', '-H', '-ltn').stdout,
+                       what=f'router listening on {port}')
         probe = ('import socket,sys\ns=socket.socket(); s.settimeout(3)\n'
                  'try:\n    s.connect((sys.argv[1], int(sys.argv[2])))\nexcept OSError:\n    sys.exit(1)')
-        closed = self.gateway()
+        closed = self.gateway(router=router)
+        self.assertEqual(closed.router, router)
         for port in (listed, unlisted):
             self.assertEqual(closed.exec('python3', '-c', probe, closed.router, str(port), check=False).returncode, 1)
-        opened = self.gateway(host_ports=str(listed))
+        opened = self.gateway(host_ports=str(listed), router=router)
+        self.assertEqual(opened.router, router)
         self.assertEqual(opened.exec('python3', '-c', probe, opened.router, str(listed), check=False).returncode, 0)
         self.assertEqual(opened.exec('python3', '-c', probe, opened.router, str(unlisted), check=False).returncode, 1)
 

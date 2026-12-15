@@ -12,7 +12,7 @@
 | Country state machine | PASS | Фиктивные ответы curl: совпадение, несовпадение, смена IP/восстановление; реальный nft lease истекает без проверяющего процесса |
 | Сборка gateway | PASS | Обновлённый образ собран локально |
 | Запуск шлюза с TUN | PASS | `tests/tun.sh` с Compose-equivalent capabilities/device rule: Mihomo подключён к `tun0` через переданный fd, работает с UID 65532 без effective capabilities, маршрут через `tun0`, IPv6 выключен |
-| Маршрут Mihomo через управляемый SOCKS5 и отказ без утечек | PASS | `tests/mihomo.py`: Docker-шлюз отправляет HTTP через локальный аутентифицированный SOCKS5; после остановки SOCKS5 HTTP и DNS блокируются, TCP/UDP-захвата на `eth0` вне SOCKS endpoint нет |
+| Маршрут Mihomo через управляемый SOCKS5 и отказ без утечек | PASS | `tests/mihomo.py`: Docker-шлюз отправляет HTTP через локальный аутентифицированный SOCKS5; после остановки SOCKS5 HTTP и DNS блокируются, на `eth0` нет исходящих TCP/UDP-пакетов к другим адресам. К прокси в той же подсети Docker пакеты идут напрямую по `eth0` |
 | Сборка рабочего образа / ClawGod / mise Java / весь CLI | PASS | `tests/installed.sh`: установлен стандартный ClawGod/native Claude, Java и Go запускаются без сети от непривилегированного UID; обязательные CLI и Docker Compose доступны |
 | Windows Orca CLI с хоста WSL | PASS | Найден работающий exe; `status --json` сообщил доступный desktop runtime 1.4.298. Пользователь сообщил версию приложения 1.4.301; обновление не выполнялось |
 | Браузер Orca из контейнера | PASS | Контейнер создал страницу в существующей Orca и выполнил JavaScript; `/tmp/claude-box-orca-browser-test.log`. Внешняя Orca не обновлялась |
@@ -58,7 +58,7 @@
 | Первый занявший порт хоста профиль сохраняет его, второй ждёт и берёт после освобождения | PASS | `tests/ports.py` (два шлюза, два моста) |
 | Служебный процесс проброса отказывает на служебные порты | PASS | `tests/ports.py` |
 | Служебный порт проброса доступен только с адреса хоста на bridge | PASS | `tests/ports.py`: хост подключается (положительный контроль), соседний контейнер — нет; однократная ручная проверка: убрать `ip saddr $router` из правила — тест падает (в репозитории не автоматизировано) |
-| Порты хоста закрыты по умолчанию и открыты только перечисленные в `HOST_PORTS` | PASS | `tests/ports.py` |
+| Порты хоста закрыты по умолчанию и открыты только перечисленные в `HOST_PORTS` | PASS | `tests/ports.py` проверяет правила шлюза с отдельным контейнером в роли маршрутизатора. На хосте Omarchy UFW блокировал вход на случайные тестовые порты даже при разрешении в шлюзе (2026-12-15) |
 | Состояние моста удаляется при остановке; `ai-box --ports`: активные, ожидающие, устаревшее состояние, ошибка моста | PASS | `tests/ports.py`, `tests/launcher.py` |
 | `DEV_PORTS` отклоняется с указанием замены; `HOST_PORTS` проверяется и передаётся шлюзу; launcher не добавляет публикацию портов в Compose | PASS | `tests/launcher.py`, `tests/check.py` (разбор `HOST_PORTS`); в `docker-compose.yml` нет `ports:` |
 | Проброс на Windows `localhost` из браузера Windows/Orca | PASS | HTTP-сервер на `127.0.0.1:18765` внутри контейнера автоматически пробросился на `localhost:18765` Windows; Windows Orca открыла страницу и `orca eval` вернул содержимое (2026-12-13) |
@@ -106,7 +106,7 @@
 | Контрактные и модульные тесты | PASS | На хосте прошли `tests/check.py` (12), `tests/integrations.py` (4), `tests/proxies.py` (15) и `tests/launcher.py` (77): выбор **профиля**, заголовок tmux, `--shell`, `--default`, обёртки `ai-box-agy`/`ai-box-claude`, `MOUNTS`, `--progress=quiet`, точечная пересборка, проброс X11-сокета и файл часового пояса `/etc/timezone` |
 | Сборка `ai-box-agent` и `tests/installed.sh` | PASS | `DOCKER_BUILDKIT=1 docker build -f Dockerfile.agent -t ai-box-agent .`; в контейнере без сети `tests/installed.sh` подтвердил пользователя `agent`, `/home/agent`, отсутствие `locales-all`/`tesseract`/`java`, наличие `xclip`, закреплённые версии ClawGod/Claude, Antigravity CLI и RTK, генерацию `nl_NL.UTF-8` через `LOCPATH` и `go run` |
 | Инкрементальный кэш BuildKit | PASS | Во временной копии контекста сборки добавлен комментарий в конец `agent-entrypoint.sh`: слой `apt-get`, перенос базовых инструментов и слои загрузки `claude`/`agy`/`rtk` взяты из кэша (`CACHED`), пересобраны только `COPY agent-entrypoint.sh`, `WORKDIR` и экспорт образа |
-| Сетевые и Docker-проверки `ai-box-vpn-gateway` | PASS | `tests/tun.sh` в read-only контейнере подтвердил запуск официального бинарника `mihomo` со стеком `gvisor` TUN от UID 65532 и локаль `nl_NL.UTF-8` через `LOCPATH`; прошли `tests/mihomo.py`, `tests/refresh.py`, `tests/ports.py` (9/9) и `tests/diagnostics.py` |
+| Сетевые и Docker-проверки `ai-box-vpn-gateway` | PASS | `tests/tun.sh` в read-only контейнере подтвердил запуск официального бинарника `mihomo` со стеком `gvisor` TUN от UID 65532 и локаль `nl_NL.UTF-8` через `LOCPATH`; на Omarchy 2026-12-15 повторно прошли `tests/mihomo.py`, `tests/refresh.py`, `tests/ports.py` (9/9), `tests/diagnostics.py` и все пять проверок образа шлюза. `tests/tun.sh` проверяет также маршрут к внешнему прокси через Docker по `eth0` |
 | Проброс буфера обмена X11/WSLg (`xclip`) | PASS | `tests/launcher.py` проверил проброс сокета `/tmp/.X11-unix/X*` и `DISPLAY`/`XAUTHORITY` и игнорирование удалённого/отсутствующего `DISPLAY`; в реальном контейнере `ai-box-agent` с проброшенным `/tmp/.X11-unix/X0` и `DISPLAY=:0` команда `xclip -selection clipboard -o -t TARGETS` подключилась к дисплею WSLg без чтения данных буфера |
 | Часовой пояс в контейнерах (`/etc/localtime`, `/etc/timezone`, `TZ=UTC`) | PASS | `/etc/localtime` переведён из симлинка в обычный файл в обоих образах, `/etc/timezone` для `agent` монтируется как `:ro` из временного файла лаунчера с `${TZ}\n` (`rm -f /etc/timezone` в read-only шлюзе); в пересобранных `ai-box-agent` (`Europe/Berlin`) и `ai-box-vpn-gateway` (`America/New_York`) `date`, `env -u TZ date` и Node `Intl.DateTimeFormat` используют профиль, а `TZ=UTC`/`TZ=Etc/UTC` остаются настоящим UTC |
 | Живая приёмка Windows Orca (`ai-box-agy`, терминал) | PASS | При настройке в Orca `Command: ai-box-agy` и `Arguments: --dangerously-skip-permissions` терминальный режим Orca запустил контейнер профиля `agy1` (`["agy","--dangerously-skip-permissions"]`); проверка `cloudflare.com/cdn-cgi/trace` подтвердила выход через **выходной прокси** (`US`), отличный от маршрута хоста (`DE`) |
@@ -129,16 +129,16 @@
 
 Не запускайте `resolve.sh` сразу после `firewall.sh`: Docker повторно выдаёт тот же адрес, и запоздалый ответ `1.1.1.1` на положительный контроль предыдущего контейнера порождает одиночный RST, который `resolve.sh` честно считает пакетом (воспроизведено; отдельно или после другого теста проходит).
 
-Проверки шлюза для проброса (служебный порт только для хоста, порты хоста закрыты по умолчанию) выполняет `python3 tests/ports.py` в настоящем контейнере шлюза, а не в offline-скриптах образа. Автопроброс и доступ к хосту проверяет `python3 tests/ports.py` (реальный Docker, образ `ai-box-vpn-gateway` пересобирается тестом).
+Команда `python3 tests/ports.py` пересобирает образ `ai-box-vpn-gateway` и проверяет автопроброс на реальный хост, доступ к служебному порту и ограничения `HOST_PORTS`. Для доступа к сервисам реального хоста проверьте также [его файрвол](docs/host-access.md).
 
 ```bash
 docker build -f Dockerfile.gateway -t ai-box-vpn-gateway .
 docker run --rm --cap-drop ALL --cap-add NET_ADMIN --cap-add CHOWN \
   --cap-add NET_RAW --cap-add SETUID --cap-add SETGID --entrypoint bash \
-  -v "$PWD/tests/firewall.sh:/test:ro" ai-box-vpn-gateway /test
+  -v "$PWD/tests/resolve.sh:/test:ro" ai-box-vpn-gateway /test
 docker run --rm --cap-drop ALL --cap-add NET_ADMIN --cap-add CHOWN \
   --cap-add NET_RAW --cap-add SETUID --cap-add SETGID --entrypoint bash \
-  -v "$PWD/tests/resolve.sh:/test:ro" ai-box-vpn-gateway /test
+  -v "$PWD/tests/firewall.sh:/test:ro" ai-box-vpn-gateway /test
 docker run --rm --cap-drop ALL --cap-add NET_ADMIN --cap-add CHOWN \
   --cap-add SETUID --cap-add SETGID --cap-add SETPCAP --entrypoint bash \
   -v "$PWD/tests/country.sh:/test:ro" ai-box-vpn-gateway /test

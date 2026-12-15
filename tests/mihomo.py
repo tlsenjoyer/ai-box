@@ -37,7 +37,7 @@ def start_gateway(name, exit_ip, *options):
 
 
 def verify_failure(container, first_hop):
-    capture = subprocess.Popen(['docker', 'exec', container, 'timeout', '6', 'tcpdump', '-p', '-n', '-l', '-i',
+    capture = subprocess.Popen(['docker', 'exec', container, 'timeout', '6', 'tcpdump', '-Q', 'out', '-p', '-n', '-l', '-i',
                                 'eth0', f'ip and (tcp or udp) and not host {first_hop}'], stdout=subprocess.PIPE,
                                stderr=subprocess.PIPE, text=True)
     time.sleep(0.5)
@@ -81,6 +81,8 @@ try:
     for cap in ('NET_ADMIN', 'MKNOD', 'SETUID', 'SETGID', 'SETPCAP', 'CHOWN', 'NET_BIND_SERVICE', 'KILL', 'NET_RAW'):
         caps += ['--cap-add', cap]
     start_gateway(gateway, proxy_ip)
+    route = gateway_exec('ip', '-j', 'route', 'get', proxy_ip).stdout
+    assert 'gateway' not in json.loads(route)[0], route
     pid = gateway_exec('cat', '/run/mihomo.pid').stdout.strip()
     assert gateway_exec('ps', '-o', 'comm=', '-p', pid).stdout.strip() == 'mihomo'
     assert gateway_exec('ps', '-o', 'uid=', '-p', pid).stdout.strip() == '65532'

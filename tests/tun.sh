@@ -20,6 +20,7 @@ test "$(ps -o uid= -p "$(cat /run/mihomo.pid)" | tr -d ' ')" = 65532
 test "$(ps -o comm= -p "$(cat /run/mihomo.pid)" | tr -d ' ')" = mihomo
 test "$(awk '/^CapEff:/ {print $2}' "/proc/$(cat /run/mihomo.pid)/status")" = 0000000000000000
 test -c /dev/net/tun
+[[ "$(ip -4 route get 203.0.113.1)" == *' via '*' dev eth0 '* ]]
 route=$(ip -4 route get 1.1.1.1)
 [[ "$route" == *'dev tun0'* ]]
 test "$(cat /proc/sys/net/ipv6/conf/all/disable_ipv6)" = 1

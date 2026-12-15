@@ -57,7 +57,10 @@ RULES
 # Keep the original route across process restarts; only the proxy uses eth0.
 ip route replace table 100 default via "$router" dev eth0
 ip rule show | grep -q "fwmark 0x1 lookup 100" || ip rule add fwmark 1 lookup 100 priority 100
-ip route replace "$proxy_ip/32" via "$router" dev eth0
+# Docker peers already have a direct route. A /32 via the host would require forwarding.
+if [[ -z $(ip -4 route show match "$proxy_ip" dev eth0 scope link) ]]; then
+    ip route replace "$proxy_ip/32" via "$router" dev eth0
+fi
 if [[ ! -c /dev/net/tun ]]; then
     install -d -m 0755 /dev/net
     mknod -m 0666 /dev/net/tun c 10 200
