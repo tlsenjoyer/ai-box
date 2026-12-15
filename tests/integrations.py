@@ -351,6 +351,10 @@ class Integrations(unittest.TestCase):
     # The scripts Claude Code passes to powershell.exe when it thinks it runs in WSL.
     SET_SCRIPT = '[Console]::InputEncoding = [Text.Encoding]::UTF8; Set-Clipboard -Value ([Console]::In.ReadToEnd())'
     GET_SCRIPT = '[Console]::OutputEncoding = [Text.Encoding]::UTF8; Get-Clipboard -Raw'
+    IMAGE_SCRIPT = ('Add-Type -AssemblyName System.Windows.Forms; $i = [System.Windows.Forms.Clipboard]::GetImage(); '
+                    'if ($null -eq $i) { exit 1 }; try { $ms = New-Object System.IO.MemoryStream; '
+                    '$i.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png); [Convert]::ToBase64String($ms.ToArray()) } '
+                    'catch { [char]33 }')
 
     def test_powershell_clipboard_shim(self):
         with tempfile.TemporaryDirectory() as raw:
@@ -360,7 +364,7 @@ class Integrations(unittest.TestCase):
                                        f'if [ "$last" = -i ]; then cat > {xclip_store}; else cat {xclip_store}; fi\n')
             bridge = tmp / 'bridge'
             bridge.write_text(f'#!/bin/sh\n[ -z "$BRIDGE_DOWN" ] || {{ echo down >&2; exit 1; }}\n'
-                              f'if [ "$1" = set ]; then cat > {bridge_store}; else cat {bridge_store}; fi\n')
+                              f'case $1 in set) cat > {bridge_store};; get) cat {bridge_store};; image) echo UE5H;; esac\n')
             for fake in (tmp / 'xclip', bridge):
                 fake.chmod(0o755)
             env = {**os.environ, 'PATH': raw + ':' + os.environ['PATH'], 'AI_BOX_CLIPBOARD_BRIDGE': str(bridge)}
@@ -372,6 +376,9 @@ class Integrations(unittest.TestCase):
             self.assertFalse(xclip_store.exists())
             result = subprocess.run([*shim, self.GET_SCRIPT], capture_output=True, text=True, env=env, check=True)
             self.assertEqual(result.stdout, 'copied\ntext\n')
+            # Claude Code pastes images by decoding base64 PNG from this script; WSLg syncs only text to X11.
+            result = subprocess.run([*shim, '-Sta', '-Command', self.IMAGE_SCRIPT], capture_output=True, text=True, env=env, check=True)
+            self.assertEqual(result.stdout, 'UE5H\n')
 
             # Without the bridge, the X11/WSLg clipboard is used.
             env['BRIDGE_DOWN'] = '1'
@@ -379,6 +386,11 @@ class Integrations(unittest.TestCase):
             self.assertEqual(xclip_store.read_text(), 'fallback')
             result = subprocess.run([*shim, self.GET_SCRIPT], capture_output=True, text=True, env=env, check=True)
             self.assertEqual(result.stdout, 'fallback')
+            result = subprocess.run([*shim, self.IMAGE_SCRIPT], capture_output=True, text=True, env=env, check=True)
+            self.assertEqual(result.stdout, 'ZmFsbGJhY2s=\n')
+            xclip_store.write_text('')
+            result = subprocess.run([*shim, self.IMAGE_SCRIPT], capture_output=True, text=True, env=env)
+            self.assertEqual((result.returncode, result.stdout), (1, ''))
 
             result = subprocess.run([*shim, 'Remove-Item C:\\'], capture_output=True, text=True, env=env)
             self.assertEqual(result.returncode, 127)
@@ -415,9 +427,11 @@ class Integrations(unittest.TestCase):
 
                 self.assertEqual(call(['set']), {b'O': 'текст'.encode(), b'E': b'', b'X': b'0'})
                 self.assertEqual((tmp / 'args').read_text().splitlines(),
-                                 ['-NoProfile', '-NonInteractive', '-Command', self.SET_SCRIPT])
+                                 ['-NoProfile', '-NonInteractive', '-Sta', '-Command', self.SET_SCRIPT])
                 call(['get'])
                 self.assertEqual((tmp / 'args').read_text().splitlines()[-1], self.GET_SCRIPT)
+                call(['image'])
+                self.assertIn('[System.Windows.Forms.Clipboard]::GetImage()', (tmp / 'args').read_text().splitlines()[-1])
                 for args in (['set', 'extra'], ['Remove-Item C:\\'], []):
                     with self.subTest(args=args):
                         self.assertEqual(call(args)[b'X'], b'1')

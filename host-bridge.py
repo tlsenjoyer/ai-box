@@ -21,6 +21,11 @@ TOOLS = {'connect', 'ping', 'orca', 'clipboard', 'mcp'}
 CLIPBOARD_SCRIPTS = {
     'set': '[Console]::InputEncoding = [Text.Encoding]::UTF8; Set-Clipboard -Value ([Console]::In.ReadToEnd())',
     'get': '[Console]::OutputEncoding = [Text.Encoding]::UTF8; Get-Clipboard -Raw',
+    # Base64 PNG for Claude Code's WSL image paste: WSLg syncs only text to the X11 clipboard.
+    'image': ('Add-Type -AssemblyName System.Windows.Forms,System.Drawing; '
+              '$i = [System.Windows.Forms.Clipboard]::GetImage(); if ($null -eq $i) { exit 1 }; '
+              '$ms = New-Object System.IO.MemoryStream; $i.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png); '
+              '[Convert]::ToBase64String($ms.ToArray())'),
 }
 WAYLAND_CLIPBOARD = {
     'copy': ['wl-copy', '--type', 'text/plain;charset=utf-8'],
@@ -437,9 +442,10 @@ def handle(conn):
             binary, *args = WAYLAND_CLIPBOARD[args[0]]
         elif tool == 'clipboard':
             if len(args) != 1 or args[0] not in CLIPBOARD_SCRIPTS:
-                raise ValueError('clipboard takes set or get')
+                raise ValueError('clipboard takes set, get or image')
             binary = shutil.which('powershell.exe') or (WINDOWS_POWERSHELL if os.path.isfile(WINDOWS_POWERSHELL) else None)
-            args = ['-NoProfile', '-NonInteractive', '-Command', CLIPBOARD_SCRIPTS[args[0]]]
+            # Windows Forms clipboard access needs a single-threaded apartment.
+            args = ['-NoProfile', '-NonInteractive', '-Sta', '-Command', CLIPBOARD_SCRIPTS[args[0]]]
             cwd = '/mnt/c' if Path('/mnt/c').is_dir() else cwd  # avoids the UNC working-directory warning
         if not binary:
             raise ValueError('host tool unavailable')
