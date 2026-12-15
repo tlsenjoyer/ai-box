@@ -2,6 +2,7 @@
 """Offline checks at host transport and session-import command boundaries."""
 import json
 import os
+import re
 from pathlib import Path
 import socket
 import struct
@@ -18,7 +19,8 @@ ROOT = Path(__file__).resolve().parents[1]
 class Integrations(unittest.TestCase):
     def hyprland_bridge(self, tmp):
         window = dict(address='0xabc', stableId='12', pid=42, mapped=True, visible=True, hidden=False,
-                      title='Probe', at=[10, 20], size=[100, 200], **{'class': 'Demo'})
+                      title='Probe', at=[10, 20], size=[100, 200], workspace=dict(id=1, name='1'),
+                      **{'class': 'Demo'})
         for name, script in {
             'orca-ide': '''case "$2" in
                 list-windows) if test -f duplicates; then cat duplicates; exit 0; fi
@@ -38,17 +40,20 @@ class Integrations(unittest.TestCase):
             esac''',
             'hyprctl': '''case "$2" in
                 clients) cat clients;;
+                monitors) cat monitors;;
                 activewindow) cat active;;
                 cursorpos) echo '{"x":15,"y":26}';;
                 *) echo "$*" >> actions; echo ok;;
             esac''',
-            'grim': 'printf PNG > "$5"',
+            'grim': 'echo grim >> captures; printf PNG > "$5"',
             'wtype': 'cat >> actions',
         }.items():
             (tmp / name).write_text(f'#!/bin/sh\ncd {tmp}\n{script}\n')
             (tmp / name).chmod(0o755)
         (tmp / 'clients').write_text(json.dumps([window]))
         (tmp / 'active').write_text(json.dumps(window))
+        (tmp / 'monitors').write_text(json.dumps([dict(activeWorkspace=dict(id=1, name='1'),
+                                                       specialWorkspace=dict(id=0, name=''))]))
         run = self.bridge(tmp, HYPRLAND_INSTANCE_SIGNATURE='test', WAYLAND_DISPLAY='test',
                           AI_BOX_ORCA=str(tmp / 'orca-ide'), ORCA_ENVIRONMENT='', ORCA_PAIRING_CODE='')
 
@@ -77,7 +82,10 @@ class Integrations(unittest.TestCase):
             actions = tmp / 'actions'
             click = ('click', '--app', 'Demo', '--x', '5', '--y', '6', '--no-screenshot')
             computer(*click)
-            self.assertEqual(actions.read_text().count('send_shortcut'), 1)
+            # The click, then a pointer move that makes Hyprland deliver its button events.
+            self.assertEqual(re.findall(r'send_shortcut|cursor\.move\(\{x=\d+,y=\d+', actions.read_text()),
+                             ['cursor.move({x=15,y=26', 'send_shortcut', 'cursor.move({x=14,y=26',
+                              'cursor.move({x=15,y=26'])
             typed = run('orca', 'computer', 'type-text', '--app', 'Demo', '--text-stdin', '--json',
                         data=b'hello')
             self.assertEqual(typed.returncode, 0, typed.stdout)
@@ -99,6 +107,43 @@ class Integrations(unittest.TestCase):
             self.assertEqual(actions.read_bytes(), before)
             for args in (['click', '--app', 'Demo', '--element-index', '1'], [*click, '--environment', 'remote']):
                 self.assertEqual(run('orca', 'computer', *args).stdout, b'native\n')
+
+    def test_hyprland_screenshot_needs_shown_workspace(self):
+        # Hyprland reports windows on hidden workspaces as visible; grim would copy another window.
+        with tempfile.TemporaryDirectory() as raw:
+            tmp = Path(raw)
+            run, window, computer = self.hyprland_bridge(tmp)
+            captures = tmp / 'captures'
+            for monitor in (dict(activeWorkspace=dict(id=2, name='2'), specialWorkspace=dict(id=0, name='')),
+                            dict(activeWorkspace=dict(id=1, name='1'),
+                                 specialWorkspace=dict(id=-98, name='special:console'))):
+                (tmp / 'monitors').write_text(json.dumps([monitor]))
+                self.assertTrue(computer('list-windows', '--app', 'Demo')['windows'][0]['isOffscreen'])
+                hidden = run('orca', 'computer', 'get-app-state', '--app', 'Demo', '--json')
+                self.assertIn('not on screen', json.loads(hidden.stdout)['error']['message'])
+                (tmp / 'failed').touch()
+                state = computer('get-app-state', '--app', 'pid:42')
+                self.assertEqual(state['snapshot']['treeText'], 'button')
+                self.assertEqual(state['screenshotStatus']['state'], 'failed')
+                (tmp / 'failed').unlink()
+                self.assertFalse(captures.exists())
+            (tmp / 'clients').write_text(json.dumps([dict(window, workspace=dict(id=-98, name='special:console'))]))
+            state = computer('get-app-state', '--app', 'Demo')
+            self.assertEqual(state['screenshotStatus']['state'], 'captured')
+
+    def test_hyprland_id_with_observation_flags(self):
+        with tempfile.TemporaryDirectory() as raw:
+            tmp = Path(raw)
+            run, window, computer = self.hyprland_bridge(tmp)
+            state = computer('get-app-state', '--app', 'Demo', '--window-id', 'hypr-12', '--max-elements', '5',
+                             '--query', 'x', '--full-tree', '--screenshot-scale', '1',
+                             '--screenshot-max-edge', '800', '--screenshot-format', 'jpeg')
+            self.assertEqual(state['screenshotStatus']['state'], 'captured')
+            bad = run('orca', 'computer', 'get-app-state', '--app', 'Demo', '--window-id', 'hypr-12',
+                      '--element-index', '3', '--json')
+            error = json.loads(bad.stdout)['error']
+            self.assertIn('--element-index', error['message'])
+            self.assertIn('Hyprland', error['message'])
 
     def test_native_window_identity(self):
         with tempfile.TemporaryDirectory() as raw:

@@ -23,12 +23,21 @@ def application(client):
     return dict(name=name, bundleId=name, pid=client['pid'])
 
 
+def shown(client):
+    # Hyprland reports clients on hidden workspaces as visible, and grim copies the screen region.
+    if not client['visible'] or client['hidden']:
+        return False
+    name = client['workspace']['name']
+    return any(name == (m['specialWorkspace']['name'] or m['activeWorkspace']['name'])
+               for m in hypr('monitors'))
+
+
 def window(client, index):
     x, y = client['at']
     width, height = client['size']
     return dict(index=index, id='hypr-' + client['stableId'], title=client['title'], x=x, y=y,
                 width=width, height=height, isMinimized=client['hidden'],
-                isOffscreen=not client['visible'], screenIndex=client.get('monitor'))
+                isOffscreen=not shown(client), screenIndex=client.get('monitor'))
 
 
 def dispatch(command):
@@ -68,6 +77,10 @@ def perform(client, opts):
             raise ValueError('Cursor or focus changed before click')
         button = {'left': 272, 'right': 273, 'middle': 274}[opts.mouse_button]
         dispatch(f"send_shortcut({{mods='',key='mouse:{button}',window='address:{address}'}})")
+        # Hyprland 0.57 holds dispatched button events until the client's next pointer event, so a
+        # GTK button would wait for its release. A one-pixel move inside the window delivers them.
+        dispatch(f'cursor.move({{x={x + (1 if opts.x == 0 else -1)},y={y}}})')
+        dispatch(f'cursor.move({{x={x},y={y}}})')
 
 
 def match_title(native, title, clients):
@@ -145,8 +158,8 @@ def operate(opts, native):
                 if not client:
                     raise ValueError('Window closed')
                 state['window'] = window(client, win['index'])
-            if not client['visible'] or client['hidden']:
-                raise ValueError('Window is not visible, use --restore-window')
+            if not shown(client):
+                raise ValueError('Window is not on screen, use --restore-window')
             add_screenshot(result, state['window'])
         except (ValueError, OSError, subprocess.SubprocessError) as error:
             if not action:
@@ -233,8 +246,8 @@ def read_orca(args, opts):
                                                f"pid:{state['app']['pid']}", '--json'], timeout=10)
             native = json.loads(listing)['result']
             client = match_title(native, state['window']['title'], hypr('clients'))
-            if not client['visible'] or client['hidden']:
-                raise ValueError('Window is not visible')
+            if not shown(client):
+                raise ValueError('Window is not on screen')
             add_screenshot(result, window(client, 0))
         except (ValueError, KeyError, OSError, subprocess.SubprocessError) as error:
             result['screenshotStatus'] = dict(state='failed', reason=str(error))
@@ -259,6 +272,12 @@ def parse(args):
     action = args[1] in ACTIONS
     if action or args[1] == 'get-app-state':
         parser.add_argument('--restore-window', action='store_true')
+    if args[1] == 'get-app-state':
+        # Output shaping only: Orca applies these to native snapshots, Hyprland ones have no tree.
+        for flag in ('--query', '--max-elements', '--screenshot-scale', '--screenshot-max-edge',
+                     '--screenshot-format'):
+            parser.add_argument(flag)
+        parser.add_argument('--full-tree', action='store_true')
     if args[1] == 'click':
         parser.add_argument('--x', type=int)
         parser.add_argument('--y', type=int)
@@ -268,6 +287,8 @@ def parse(args):
         text.add_argument('--text')
         text.add_argument('--text-stdin', action='store_true')
     opts, other = parser.parse_known_args(args[1:])
+    if other and (opts.window_id or '').startswith('hypr-'):
+        raise ValueError(f'{other[0]} is not supported for Hyprland window IDs')
     if (other or (not opts.app and opts.command != 'list-apps')
             or (opts.command == 'click' and (opts.x is None or opts.y is None))
             or (opts.command == 'type-text' and opts.text is None and not opts.text_stdin)):
