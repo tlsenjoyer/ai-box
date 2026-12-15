@@ -125,6 +125,37 @@
 | Установка навыков в контейнере | PASS | В `agy1` скрипт `/home/user/dev/ai/install.sh` с временным `HOME` установил 9 навыков. Проверены ссылки Claude Code на `orca-cli` и `orchestration` |
 | Буфер Claude Code 2.1.337 в Omarchy | PASS | В `cc1` выделение 12 символов событиями мыши через tmux прочитано на хосте через `wl-paste`. В обратную сторону проверены кириллица через `xclip`, побайтовое совпадение PNG и вставка Ctrl+V в Claude Code (`[Image #1]`). Исходное содержимое буфера восстановлено |
 
+## Windows (WSL2) после моста Hyprland — 2026-12-15
+
+Claude Code (`ai-box-claude`, профиль `cc1`) в чате Windows Orca 1.4.308, ai-box `caaf349`, хост `6.18.58.1-microsoft-standard-WSL2`. В образе `xclip` ведёт в `host-bridge.py`.
+
+| Сценарий | Результат | Доказательство / ограничение |
+|---|---|---|
+| Сеть профиля | PASS | `cdn-cgi/trace` показал страну выхода `DE` |
+| Orca CLI и скриншот вкладки | PASS | `status --json`: runtime `ready`. Вкладка example.com, созданная `tab create --headless --worktree id:…` в Windows-worktree, и `screenshot --page <id> --json` вернули путь `/run/ai-box-host/files/…png`, PNG читается. Проект `claude-box` открыт в Orca через WSL-рантайм (`--environment wsl:archlinux`). Без `--environment` `tab create` отвечает «This workspace runs on a paired server», а с ним `browser_unavailable`: в WSL-рантайме Orca нет браузера, поэтому вкладки создаются только в Windows-worktree |
+| Computer Use на Windows | PASS | `capabilities`: `win32`, `orca-computer-use-windows`. `list-apps`, `list-windows` и `get-app-state --query/--max-elements` без `hypr`-ID и ошибок `hyprctl`. Скриншот окна пришёл из `/run/ai-box-host/files/`. `launch-app notepad` с первого раза упал с ошибкой WSL interop `UtilAcceptVsock … accept4 failed 110`, повтор прошёл (`delivery: background`). Клик «Add New Tab» вывел Блокнот вперёд (`foreground`). `type-text --element-index` в пустую вкладку дал `verified` в фоне. `type-text` без индекса, пока Блокнот был впереди, прошёл синтетическим вводом. `hotkey` при неактивном окне отклонён с `background_unavailable`. Тестовая вкладка закрыта через File → Close tab → Don't save, остальные вкладки не тронуты. `--restore-window` не использовался |
+| Буфер и картинки | PASS | `/run/ai-box-host/wayland-clipboard` нет. `xclip -selection clipboard -o -t TARGETS` подключился к WSLg (`DISPLAY=:0`) и вернул список форматов, содержимое не читалось. Картинки, вставленные Ctrl+V в чат Orca, дошли до Claude Code |
+| Слияние Claude settings в `install.sh` (`~/dev/ai` `4464018`) | PASS | После `install.sh` в `~/.claude/settings.json` есть `statusLine`, хук `rtk hook claude` и все 7 правил deny из `claude/settings.json`. Повторный запуск без `differs` |
+
+Осторожно: `get-app-state --query` ищет и по тексту документов. В приложениях с открытыми файлами пользователя (например, в Блокноте с восстановленными вкладками) запрос по короткому слову выводит содержимое документа. Отфильтровывайте строки `document` или выбирайте слово запроса, которого нет в тексте.
+
+## Windows (WSL2) после моста Hyprland, обычный терминал — 2026-12-15
+
+Claude Code 2.1.337 (`ai-box-claude`, профиль `cc1`) в Windows Terminal, ai-box `464f662`, `~/dev/ai` `140a3bf`, Docker Engine 29.10.1, хост `6.18.58.1-microsoft-standard-WSL2`. В образе `readlink -f /usr/local/bin/xclip` ведёт в `/usr/local/lib/ai-box/host-bridge.py`.
+
+| Сценарий | Результат | Доказательство / ограничение |
+|---|---|---|
+| Тесты на хосте | PASS | `check.py` (12), `integrations.py` (17), `launcher.py` (83), `proxies.py` (15), `ports.py` (9): OK. `mihomo.py`: PASS (direct, shared SOCKS5 и HTTP, разные выходы, fail-closed HTTP и DNS). `diagnostics.py` завершился с кодом 0. `bash -n` для скриптов без ошибок |
+| `tests/tun.sh` в образе шлюза (`267e661`) | PASS | «gateway starts, unprivileged Mihomo receives the TUN fd, protected route uses TUN, IPv6 disabled, custom locale active» |
+| Сеть профиля | PASS | `ai-box --check cc1`: Configuration, SOCKS5, DNS, Country ok. `cdn-cgi/trace` из контейнера: `loc=DE` |
+| `xclip` через `host-bridge.py` без маркера Wayland | PASS | `/run/ai-box-host/wayland-clipboard` нет. Строка с кириллицей записана `xclip -selection clipboard` и прочитана через `-o` без искажений. `-o -t TARGETS`: `TARGETS UTF8_STRING`. Исходный буфер сохранён, восстановлен и сверен побайтно |
+| Картинка из Windows → Ctrl+V в Claude Code | FAIL → исправлено, PASS | Claude Code в «WSL» читает картинку через `powershell.exe` (`Clipboard::GetImage()` → base64 PNG), а `powershell-clipboard.sh` отклонял этот вызов, поэтому Claude Code отвечал «no image in clipboard». Обойти через `xclip` нельзя: картинку в буфере Windows (`ContainsImage()` = True) WSLg в X11 не передаёт, `TARGETS` содержит только текстовые форматы. Исправление: фильтр передаёт вызов в мост (`clipboard image`, фиксированный скрипт Windows PowerShell с `-Sta`). На хосте скрипт вернул PNG 64×48, без картинки завершается с кодом 1. Текстовые `set`/`get` с `-Sta` работают. После перезапуска `cc1` картинка, скопированная из браузера, вставлена Ctrl+Alt+V (Windows Terminal шлёт `\u0016`) в Claude Code как `[Image #1]` |
+| Выделение мышью → Windows | PASS | Пользователь выделил текст в Claude Code и вставил его в Windows-приложение |
+| Orca CLI из терминала | PASS | `status --json`: runtime `ready`, Orca 1.4.308. `computer capabilities`: `win32`, `orca-computer-use-windows`. `list-apps` вернул Windows-процессы. Ошибок `hyprland`/`hyprctl` нет |
+| Слияние Claude settings в `install.sh` | PASS | Первый запуск: `merged … (from …/claude/settings.json)`, повторный: `ok … (merged from repo)`, предупреждения `differs` нет. В файле есть `statusLine`, хук `rtk hook claude` и 7 правил deny. `tests/test_install.py`: 15 тестов, OK. Слияние заменило `model`, выбранную через `/model` (`opus`), на значение из репозитория (`sonnet`). Так задумано |
+| Statusline | PASS | Пользователь видит statusline в сеансе Claude Code |
+| `~/.claude/CLAUDE.md` без `~/Shared` | PASS | `grep -c Shared` → 0 |
+
 ## Повторение офлайн сетевых проверок
 
 Не запускайте `resolve.sh` сразу после `firewall.sh`: Docker повторно выдаёт тот же адрес, и запоздалый ответ `1.1.1.1` на положительный контроль предыдущего контейнера порождает одиночный RST, который `resolve.sh` честно считает пакетом (воспроизведено; отдельно или после другого теста проходит).
