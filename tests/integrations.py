@@ -125,8 +125,8 @@ class Integrations(unittest.TestCase):
 
     def bridge(self, tmp, **env):
         path = tmp / 'control.sock'
-        linux = ('import runpy,sys,os; from types import SimpleNamespace; '
-                 'os.uname=lambda: SimpleNamespace(release="linux"); '
+        linux = ('import runpy,sys,os; '
+                 'os.uname=lambda: os.uname_result(("Linux","test","linux","test","x86_64")); '
                  'sys.argv=sys.argv[1:]; runpy.run_path(sys.argv[0],run_name="__main__")')
         server = subprocess.Popen(['python3', '-c', linux, str(ROOT / 'host-bridge.py'), '--serve', str(path)],
                                   env={**os.environ, 'PATH': f'{tmp}:' + os.environ['PATH'], **env})
