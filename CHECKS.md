@@ -113,6 +113,14 @@
 | Windows Orca: Antigravity Native Chat, модели и Usage Gauge | OUT OF SCOPE | В встроенном чате (Native Chat) отображается только `Hydrogen` и запрос входа: по коду демона Orca (`orcad-server.js`) чат, обнаружение моделей и индикатор квот задают `ignoreAgentCommandSetting: true` и вызывают хостовый `agy` с проверкой `~/.gemini/antigravity-cli/antigravity-oauth-token`. Копирование токенов и **состояния агента** на хост противоречит ADR 0002; ограничение зафиксировано в [docs/agents-and-tools.md](docs/agents-and-tools.md) |
 | Windows Orca: Claude Code (`ai-box-claude`) | PASS | Пользователь подтвердил живую работу профиля `cc1` (`AGENT=claude`) как в обычном терминале, так и в Windows Orca в обоих режимах (Terminal и Native Chat); обёртка `ai-box-claude` и `--default claude` проверены в `tests/launcher.py`. Индикатор квот Orca читает хостовый `~/.claude` напрямую и остаётся вне объёма по ADR 0002 |
 
+## Orca: пути через мост и Linux-хост — 2026-12-15
+
+| Сценарий | Результат | Доказательство / ограничение |
+|---|---|---|
+| Пути и файлы Windows Orca из профиля (ADR 0005) | PASS | Живая проверка в WSL: путь скриншота (`tab screenshot`, текст и `--json`) заменён на `/run/ai-box-host/files/…png`, файл читается; скриншот `computer get-app-state` скопирован; `tab list --environment "archlinux (WSL)" --worktree path:/home/user/dev/claude-box` работает; `upload --files /tmp/x.png` отклонён с понятным сообщением |
+| Поиск CLI Orca на Linux (`orca-ide`) | PASS | `tests/integrations.py`: `orca` из `PATH` (экранный диктор) не берётся, находится `~/.local/bin/orca-ide`, затем `orca-ide` из `PATH`, `AI_BOX_ORCA` важнее всего; ответ поддельного Linux-CLI через мост переведён без формата Windows |
+| Живая приёмка Orca на Linux-хосте (например, Omarchy) | NOT RUN | Нет Linux-хоста с установленной Orca; имя `orca-ide` и каталоги `~/.local/bin`, `/opt/{Orca,orca-ide,orca}/resources/bin` взяты из кода Orca 1.4.x (`app.asar`) |
+
 ## Повторение офлайн сетевых проверок
 
 Не запускайте `resolve.sh` сразу после `firewall.sh`: Docker повторно выдаёт тот же адрес, и запоздалый ответ `1.1.1.1` на положительный контроль предыдущего контейнера порождает одиночный RST, который `resolve.sh` честно считает пакетом (воспроизведено; отдельно или после другого теста проходит).

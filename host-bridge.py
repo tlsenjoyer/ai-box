@@ -92,6 +92,26 @@ OUTPUT_PATH = re.compile(r'"(?:[^"\\\n]|\\.)*"'
                          r'|(?<![\w.~:/-])/[^\s"\'<>|]+')
 
 
+def on_wsl():
+    return 'microsoft' in os.uname().release.lower()
+
+
+def orca_binary(environ=os.environ, home=None, wsl=None):
+    """The host's Orca CLI: AI_BOX_ORCA, Windows orca.exe under WSL, else the Linux orca-ide."""
+    if environ.get('AI_BOX_ORCA'):
+        return environ['AI_BOX_ORCA']
+    if on_wsl() if wsl is None else wsl:
+        # WSL's own orca-ide is a PowerShell wrapper around the same orca.exe; call orca.exe directly.
+        candidates = list(Path('/mnt/c/Users').glob('*/AppData/Local/Programs/orca/resources/bin/orca.exe'))
+        return str(candidates[0]) if len(candidates) == 1 else None
+    # On Linux Orca names its CLI orca-ide: a bare `orca` is usually the GNOME screen reader.
+    home = Path(home or Path.home())
+    candidates = [shutil.which('orca-ide', path=environ.get('PATH')), home / '.local/bin/orca-ide',
+                  *(Path(base, 'resources/bin', name) for base in ('/opt/Orca', '/opt/orca-ide', '/opt/orca')
+                    for name in ('orca-ide', 'orca'))]
+    return next((str(c) for c in candidates if c and os.path.isfile(c) and os.access(c, os.X_OK)), None)
+
+
 def mounts(environ=os.environ):
     """[(host_path, container_path)] of the profile's mounted directories, from ai-box."""
     return [(PurePosixPath(host), PurePosixPath(container))
@@ -389,13 +409,12 @@ def handle(conn):
         binary = shutil.which(tool)
         paths = None
         if tool == 'orca':
-            binary = os.environ.get('AI_BOX_ORCA')
+            binary = orca_binary()
             if not binary:
-                candidates = list(Path('/mnt/c/Users').glob('*/AppData/Local/Programs/orca/resources/bin/orca.exe'))
-                binary = str(candidates[0]) if len(candidates) == 1 else None
-            if binary:
-                paths = OrcaPaths(mounts(), BRIDGE_DIR, windows=str(binary).lower().endswith('.exe') and not targets_paired_server(args))
-                args = paths.arguments(args)
+                raise Refused('Orca CLI not found on the host. Install the CLI from the Orca app '
+                              'or set AI_BOX_ORCA to its path before starting ai-box.')
+            paths = OrcaPaths(mounts(), BRIDGE_DIR, windows=binary.lower().endswith('.exe') and not targets_paired_server(args))
+            args = paths.arguments(args)
         if tool == 'ping':
             args = ping_args(args)
         if tool == 'clipboard':

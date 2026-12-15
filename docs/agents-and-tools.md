@@ -25,16 +25,21 @@ mise use java@temurin-21
 - **Вставка скриншотов.** Если на хосте доступен локальный сокет X11/WSLg (`/tmp/.X11-unix/X*` или `/mnt/wslg/.X11-unix/X0`), `ai-box` автоматически пробрасывает его и переменную `DISPLAY` в контейнер (где установлен `xclip`), чтобы вставка изображений из буфера обмена Windows работала в CLI-агентах.
 - **Обновление.** Версия зафиксирована в `Dockerfile.agent` (`AGY_VERSION`, `AGY_URL`, `AGY_SHA512`). Новые значения возьмите из [манифеста](https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_amd64.json) и пересоберите образ.
 
-## Windows Orca
+## Orca
 
-Команда `orca` в контейнере вызывает Orca, установленную в Windows. Если установок несколько, перед запуском задайте `AI_BOX_ORCA` с Linux-путём к `orca.exe`. Новый проект сначала зарегистрируйте: `orca repo add --path /home/user/dev/проект`.
+Команда `orca` в контейнере вызывает Orca хоста через мост:
 
-**Пути и файлы** ([ADR 0005](adr/0005-orca-paths-through-bridge.md)). Пути контейнера в аргументах `orca` мост переводит в пути хоста, а пути хоста в выводе — обратно:
+- **WSL**: Orca, установленную в Windows (`orca.exe`). Если установок несколько, перед запуском задайте `AI_BOX_ORCA` с Linux-путём к нужному `orca.exe`.
+- **Linux** (например, Omarchy): CLI Orca, который на Linux называется `orca-ide` (имя `orca` там обычно занято экранным диктором GNOME). Мост ищет его в `PATH`, в `~/.local/bin` и в `/opt/{Orca,orca-ide,orca}/resources/bin`. Если CLI не установлен, установите его из Orca или задайте `AI_BOX_ORCA`.
+
+Новый проект сначала зарегистрируйте: `orca repo add --path /home/user/dev/проект`.
+
+**Пути и файлы** ([ADR 0005](adr/0005-orca-paths-through-bridge.md)). Пути контейнера в аргументах `orca` мост переводит в пути хоста, а пути хоста в выводе — обратно. На Linux пути хоста не переводятся в формат Windows, остальное работает так же:
 
 - Файлы, которые передаёте в Orca (`upload --files`, `--body-file`, `--path` и т. п.), должны лежать в подключённом каталоге (`MOUNTS`), например в проекте. Путь вроде `/tmp/x.png` мост отклоняет с сообщением `ai-box: ... is not in a mounted directory`.
 - Файлы, которые Orca создаёт у себя (`screenshot`, `full-screenshot`, `pdf`, скриншоты `computer`, загрузки во временные каталоги), мост копирует в `/run/ai-box-host/files/` и подставляет этот путь в вывод, текстовый и `--json`. Копии живут до закрытия сеанса; файл больше 300 МБ не копируется — сохраните его сразу в проект (`download --path /home/user/dev/проект/файл`).
 - Профиль, запущенный в WSL, работает с Orca как с сервером в паре: `orca worktree list --environment "archlinux (WSL)"`, а для вкладок браузера — `--environment ... --worktree id:<id>` или `--page <browserPageId>`. С таким `--environment` пути Linux передаются без перевода.
-- Скиллы Orca (`orca-cli` и другие) в профиль ставит `install.sh` из репозитория настроек агентов; `orca skills install` из контейнера ставит их в Windows, а не в профиль.
+- Скиллы Orca (`orca-cli` и другие) в профиль ставит `install.sh` из репозитория настроек агентов; `orca skills install` из контейнера ставит их на хост (в Windows или в Linux), а не в профиль.
 
 Чтобы запускать `ai-box` из самой Orca (в режиме терминала — через нужный профиль и его выходной прокси):
 

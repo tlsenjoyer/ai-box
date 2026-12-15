@@ -363,6 +363,29 @@ class Integrations(unittest.TestCase):
             self.assertEqual(text, line)
             self.assertIn(b'larger than', notes)
 
+    def test_orca_binary_on_linux(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location('host_bridge', ROOT / 'host-bridge.py')
+        bridge = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(bridge)
+        with tempfile.TemporaryDirectory() as raw:
+            home, path = Path(raw) / 'home', Path(raw) / 'path'
+            path.mkdir()
+            (path / 'orca').write_text('#!/bin/sh\n')  # the GNOME screen reader, not Orca
+            (path / 'orca').chmod(0o755)
+            env = {'PATH': str(path)}
+            find = lambda environ: bridge.orca_binary(environ, home=home, wsl=False)
+            self.assertIsNone(find(env))
+            launcher = home / '.local/bin/orca-ide'
+            launcher.parent.mkdir(parents=True)
+            launcher.write_text('#!/bin/sh\n')
+            launcher.chmod(0o755)
+            self.assertEqual(find(env), str(launcher))
+            (path / 'orca-ide').write_text('#!/bin/sh\n')
+            (path / 'orca-ide').chmod(0o755)
+            self.assertEqual(find(env), str(path / 'orca-ide'))
+            self.assertEqual(find({**env, 'AI_BOX_ORCA': '/x/orca'}), '/x/orca')
+
     def test_orca_output_through_bridge(self):
         with tempfile.TemporaryDirectory() as raw:
             tmp = Path(raw)
