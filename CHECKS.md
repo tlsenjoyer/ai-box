@@ -119,7 +119,11 @@
 |---|---|---|
 | Пути и файлы Windows Orca из профиля (ADR 0005) | PASS | Живая проверка в WSL: путь скриншота (`tab screenshot`, текст и `--json`) заменён на `/run/ai-box-host/files/…png`, файл читается; скриншот `computer get-app-state` скопирован; `tab list --environment "archlinux (WSL)" --worktree path:/home/user/dev/claude-box` работает; `upload --files /tmp/x.png` отклонён с понятным сообщением |
 | Поиск CLI Orca на Linux (`orca-ide`) | PASS | `tests/integrations.py`: `orca` из `PATH` (экранный диктор) не берётся, находится `~/.local/bin/orca-ide`, затем `orca-ide` из `PATH`, `AI_BOX_ORCA` важнее всего; ответ поддельного Linux-CLI через мост переведён без формата Windows |
-| Живая приёмка Orca на Linux-хосте (например, Omarchy) | NOT RUN | Нет Linux-хоста с установленной Orca; имя `orca-ide` и каталоги `~/.local/bin`, `/opt/{Orca,orca-ide,orca}/resources/bin` взяты из кода Orca 1.4.x (`app.asar`) |
+| Живая приёмка Orca на Linux-хосте (Omarchy, Hyprland) | PASS | На хосте `~/.local/bin/orca-ide` ведёт в `~/.cache/orca/appimage/launcher/orca-ide`. Хост и контейнер `agy1` через `status --json` видят один runtime 1.4.309. Работает `tab list --worktree path:/home/user/dev/ai-box`. Для `upload --files /tmp/x.png` мост вернул `is not in a mounted directory` |
+| Скриншоты браузера из профиля | PASS | В 1.4.309 команда — `orca screenshot --page <id>`. На example.com текст и `--json` вернули пути в `/run/ai-box-host/files/`, оба PNG декодированы (903×583). Проверены обычная вкладка и `--headless`. На `about:blank` Orca вернула тайм-аут отрисовки даже напрямую на хосте |
+| Computer Use под Hyprland 0.57.2 | PASS | Из `cc1` мост нашёл отдельное GTK-окно по PID, показал его ID и вернул читаемый PNG 600×324. Без фокуса ввод отклонён. С `--restore-window` тестовое поле зарегистрировало ровно один клик и строку `hello Linux` из `--text-stdin`. Сама Orca 1.4.309 для этого окна вернула `app_not_found` |
+| Установка навыков в контейнере | PASS | В `agy1` скрипт `/home/user/dev/ai/install.sh` с временным `HOME` установил 9 навыков. Проверены ссылки Claude Code на `orca-cli` и `orchestration` |
+| Буфер Claude Code 2.1.337 в Omarchy | PASS | В `cc1` выделение 12 символов событиями мыши через tmux прочитано на хосте через `wl-paste`. В обратную сторону проверены кириллица через `xclip`, побайтовое совпадение PNG и вставка Ctrl+V в Claude Code (`[Image #1]`). Исходное содержимое буфера восстановлено |
 
 ## Повторение офлайн сетевых проверок
 

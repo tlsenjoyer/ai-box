@@ -16,6 +16,154 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class Integrations(unittest.TestCase):
+    def hyprland_bridge(self, tmp):
+        window = dict(address='0xabc', stableId='12', pid=42, mapped=True, visible=True, hidden=False,
+                      title='Probe', at=[10, 20], size=[100, 200], **{'class': 'Demo'})
+        for name, script in {
+            'orca-ide': '''case "$2" in
+                list-windows) if test -f duplicates; then cat duplicates; exit 0; fi
+                if test "$4" = Native || test "$4" = pid:42; then
+                    echo '{"ok":true,"result":{"app":{"pid":42},"windows":[{"index":0,"id":"23","title":"Probe"}]}}'
+                    exit 0
+                fi
+                echo '{"ok":false,"error":{"code":"app_not_found"}}'; exit 1;;
+                get-app-state) if test -f failed; then
+                    echo '{"ok":true,"result":{"snapshot":{"app":{"pid":42},"window":{"title":"Probe"},"treeText":"button"},"screenshot":null,"screenshotStatus":{"state":"failed"}}}'
+                    exit 0
+                fi
+                echo '{"ok":false,"error":{"code":"window_not_found"}}'; exit 1;;
+                list-apps) echo '{"ok":true,"result":{"apps":[{"name":"Native","pid":77}]}}';;
+                click|type-text) echo native >> actions; echo native;;
+                *) echo '{"id":"test","ok":false,"error":{"code":"app_not_found"}}'; exit 1;;
+            esac''',
+            'hyprctl': '''case "$2" in
+                clients) cat clients;;
+                activewindow) cat active;;
+                cursorpos) echo '{"x":15,"y":26}';;
+                *) echo "$*" >> actions; echo ok;;
+            esac''',
+            'grim': 'printf PNG > "$5"',
+            'wtype': 'cat >> actions',
+        }.items():
+            (tmp / name).write_text(f'#!/bin/sh\ncd {tmp}\n{script}\n')
+            (tmp / name).chmod(0o755)
+        (tmp / 'clients').write_text(json.dumps([window]))
+        (tmp / 'active').write_text(json.dumps(window))
+        run = self.bridge(tmp, HYPRLAND_INSTANCE_SIGNATURE='test', WAYLAND_DISPLAY='test',
+                          AI_BOX_ORCA=str(tmp / 'orca-ide'), ORCA_ENVIRONMENT='', ORCA_PAIRING_CODE='')
+
+        def computer(*args):
+            result = run('orca', 'computer', *args, '--json')
+            self.assertEqual(result.returncode, 0, (result.stderr, result.stdout))
+            return json.loads(result.stdout)['result']
+        return run, window, computer
+
+    def test_hyprland_computer(self):
+        with tempfile.TemporaryDirectory() as raw:
+            tmp = Path(raw)
+            run, window, computer = self.hyprland_bridge(tmp)
+
+            apps = computer('list-apps')['apps']
+            self.assertEqual([app['pid'] for app in apps], [77, 42])
+            self.assertEqual(computer('list-windows', '--app', 'Demo')['windows'][0]['id'], 'hypr-12')
+            state = computer('get-app-state', '--app', 'pid:42')
+            path = Path(state['screenshot']['path'])
+            self.assertEqual(str(path.parent), '/run/ai-box-host/files')
+            self.assertEqual((tmp / 'files' / path.name).read_bytes(), b'PNG')
+            (tmp / 'failed').touch()
+            state = computer('get-app-state', '--app', 'pid:42')
+            self.assertEqual(state['snapshot']['treeText'], 'button')
+            self.assertEqual(state['screenshotStatus']['state'], 'captured')
+            actions = tmp / 'actions'
+            click = ('click', '--app', 'Demo', '--x', '5', '--y', '6', '--no-screenshot')
+            computer(*click)
+            self.assertEqual(actions.read_text().count('send_shortcut'), 1)
+            typed = run('orca', 'computer', 'type-text', '--app', 'Demo', '--text-stdin', '--json',
+                        data=b'hello')
+            self.assertEqual(typed.returncode, 0, typed.stdout)
+            self.assertTrue(actions.read_text().endswith('hello'))
+            before = actions.read_bytes()
+            (tmp / 'clients').write_text(json.dumps([window, dict(window, stableId='13')]))
+            self.assertNotEqual(run('orca', 'computer', *click, '--window-index', '0').returncode, 0)
+            self.assertEqual(actions.read_bytes(), before)
+            (tmp / 'clients').write_text(json.dumps([window]))
+            bad = run('orca', 'computer', *click, '--window-index', 'bad', '--json')
+            self.assertFalse(json.loads(bad.stdout)['ok'])
+            (tmp / 'active').write_text('{}')
+            refused = run('orca', 'computer', *click)
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertEqual(refused.stdout, b'')
+            self.assertIn(b'not focused', refused.stderr)
+            refused = run('orca', 'computer', *click, '--json')
+            self.assertFalse(json.loads(refused.stdout)['ok'])
+            self.assertEqual(actions.read_bytes(), before)
+            for args in (['click', '--app', 'Demo', '--element-index', '1'], [*click, '--environment', 'remote']):
+                self.assertEqual(run('orca', 'computer', *args).stdout, b'native\n')
+
+    def test_native_window_identity(self):
+        with tempfile.TemporaryDirectory() as raw:
+            tmp = Path(raw)
+            run, window, computer = self.hyprland_bridge(tmp)
+            (tmp / 'clients').write_text(json.dumps([dict(window, stableId='13', title='Other'), window]))
+            (tmp / 'failed').touch()
+            self.assertEqual([w['id'] for w in computer('list-windows', '--app', 'Native')['windows']], ['23', 'hypr-13'])
+            state = computer('get-app-state', '--app', 'Native', '--window-id', '23')
+            self.assertEqual(state['snapshot']['treeText'], 'button')
+            computer('type-text', '--app', 'Native', '--window-index', '0', '--text', 'target')
+            (tmp / 'grim').write_text('#!/bin/sh\nexit 1\n')
+            state = computer('get-app-state', '--app', 'Native', '--window-id', '23')
+            self.assertEqual(state['snapshot']['treeText'], 'button')
+            self.assertEqual(state['screenshotStatus']['state'], 'failed')
+            (tmp / 'clients').write_text(json.dumps([window, dict(window, stableId='13')]))
+            self.assertEqual([w['id'] for w in computer('list-windows', '--app', 'Native')['windows']], ['23', 'hypr-12', 'hypr-13'])
+            (tmp / 'clients').write_text(json.dumps([window]))
+            duplicates = [dict(index=i, id=str(i), title='Probe') for i in range(2)]
+            (tmp / 'duplicates').write_text(json.dumps(dict(ok=True, result=dict(app=dict(pid=42), windows=duplicates))))
+            bad = run('orca', 'computer', 'type-text', '--app', 'Native', '--window-index', '0', '--text', 'x')
+            self.assertNotEqual(bad.returncode, 0)
+            self.assertEqual((tmp / 'actions').read_text(), 'target')
+
+    def bridge(self, tmp, **env):
+        path = tmp / 'control.sock'
+        linux = ('import runpy,sys,os; from types import SimpleNamespace; '
+                 'os.uname=lambda: SimpleNamespace(release="linux"); '
+                 'sys.argv=sys.argv[1:]; runpy.run_path(sys.argv[0],run_name="__main__")')
+        server = subprocess.Popen(['python3', '-c', linux, str(ROOT / 'host-bridge.py'), '--serve', str(path)],
+                                  env={**os.environ, 'PATH': f'{tmp}:' + os.environ['PATH'], **env})
+        self.addCleanup(server.wait, timeout=5)
+        self.addCleanup(server.terminate)
+        for _ in range(100):
+            if path.exists():
+                break
+            time.sleep(.01)
+
+        def run(tool, *args, data=b''):
+            return subprocess.run(['python3', '-c',
+                                   'import runpy,sys; sys.exit(runpy.run_path(sys.argv[1])["client"]('
+                                   'sys.argv[2], sys.argv[3], sys.argv[4:]))',
+                                   str(ROOT / 'host-bridge.py'), str(path), tool, *args],
+                                  input=data, capture_output=True, timeout=5)
+        return run
+
+    def test_wayland_clipboard(self):
+        with tempfile.TemporaryDirectory() as raw:
+            tmp = Path(raw)
+            for name, script in [('wl-copy', f'cat > {tmp}/text'),
+                                 ('wl-paste', f'case "$*" in *--list-types*) echo image/png;; '
+                                              f'*image/png*) printf "PNG\\000";; *) cat {tmp}/text;; esac')]:
+                (tmp / name).write_text('#!/bin/sh\n' + script)
+                (tmp / name).chmod(0o755)
+            run = self.bridge(tmp, WAYLAND_DISPLAY='wayland-test')
+            def clip(*args, **kw):
+                result = run('xclip', '-selection', 'clipboard', *args, **kw)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                return result.stdout
+            text = 'текст\n\n'.encode()
+            clip(data=text)
+            self.assertEqual(clip('-o'), text)
+            self.assertEqual(clip('-o', '-t', 'TARGETS'), b'image/png\n')
+            self.assertEqual(clip('-t', 'image/png', '-o'), b'PNG\0')
+
     def test_host_transport(self):
         with tempfile.TemporaryDirectory() as raw:
             tmp = Path(raw)

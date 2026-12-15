@@ -22,6 +22,12 @@ CLIPBOARD_SCRIPTS = {
     'set': '[Console]::InputEncoding = [Text.Encoding]::UTF8; Set-Clipboard -Value ([Console]::In.ReadToEnd())',
     'get': '[Console]::OutputEncoding = [Text.Encoding]::UTF8; Get-Clipboard -Raw',
 }
+WAYLAND_CLIPBOARD = {
+    'copy': ['wl-copy', '--type', 'text/plain;charset=utf-8'],
+    'text': ['wl-paste', '--no-newline', '--type', 'text'],
+    'types': ['wl-paste', '--list-types'],
+    'png': ['wl-paste', '--no-newline', '--type', 'image/png'],
+}
 WINDOWS_POWERSHELL = '/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe'
 CHILDREN = set()
 MCP_NAME = re.compile(r'[a-z0-9][a-z0-9_-]{0,63}')
@@ -415,9 +421,21 @@ def handle(conn):
                               'or set AI_BOX_ORCA to its path before starting ai-box.')
             paths = OrcaPaths(mounts(), BRIDGE_DIR, windows=binary.lower().endswith('.exe') and not targets_paired_server(args))
             args = paths.arguments(args)
+            if (args[:1] == ['computer'] and len(args) > 1
+                    and args[1] in ('list-apps', 'list-windows', 'get-app-state', 'click', 'type-text')
+                    and os.environ.get('HYPRLAND_INSTANCE_SIGNATURE') and not on_wsl()
+                    and not targets_paired_server(args) and not os.environ.get('ORCA_PAIRING_CODE')
+                    and os.environ.get('ORCA_ENVIRONMENT', '') in ('', 'local')):
+                args = ['-I', str(Path(__file__).with_name('hyprland.py')), binary,
+                        str(BRIDGE_DIR), str(MAX_COPY), str(CONTAINER_BRIDGE_DIR), *args]
+                binary = sys.executable
         if tool == 'ping':
             args = ping_args(args)
-        if tool == 'clipboard':
+        if tool == 'clipboard' and len(args) == 1 and args[0] in WAYLAND_CLIPBOARD:
+            if not (BRIDGE_DIR / 'wayland-clipboard').exists():
+                raise Refused('Wayland clipboard unavailable')
+            binary, *args = WAYLAND_CLIPBOARD[args[0]]
+        elif tool == 'clipboard':
             if len(args) != 1 or args[0] not in CLIPBOARD_SCRIPTS:
                 raise ValueError('clipboard takes set or get')
             binary = shutil.which('powershell.exe') or (WINDOWS_POWERSHELL if os.path.isfile(WINDOWS_POWERSHELL) else None)
@@ -505,6 +523,8 @@ def serve(path):
     global BRIDGE_DIR
     BRIDGE_DIR = Path(path).parent
     os.umask(0o077)
+    if not on_wsl() and os.environ.get('WAYLAND_DISPLAY') and shutil.which('wl-copy') and shutil.which('wl-paste'):
+        (BRIDGE_DIR / 'wayland-clipboard').touch()
     with socket.socket(socket.AF_UNIX) as server:
         server.bind(path + '.pending')
         server.listen(16)
@@ -520,6 +540,18 @@ def serve(path):
 
 
 def client(path, tool, args):
+    if tool == 'xclip':
+        # Claude Code also writes PRIMARY. Leave it and other X11 operations to xclip.
+        operation = None
+        if args[:2] == ['-selection', 'clipboard'] and Path(path).with_name('wayland-clipboard').exists():
+            operation = {
+                (): 'copy', ('-i',): 'copy', ('-o',): 'text',
+                ('-o', '-t', 'TARGETS'): 'types', ('-t', 'TARGETS', '-o'): 'types',
+                ('-o', '-t', 'image/png'): 'png', ('-t', 'image/png', '-o'): 'png',
+            }.get(tuple(args[2:]))
+        if not operation:
+            os.execv('/usr/bin/xclip', ['xclip', *args])
+        tool, args = 'clipboard', [operation]
     if tool == 'ping':
         args = ping_args(args, resolve=True)
     with socket.socket(socket.AF_UNIX) as conn:

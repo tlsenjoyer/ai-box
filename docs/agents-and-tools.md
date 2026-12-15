@@ -13,7 +13,9 @@ mise use java@temurin-21
 
 Агент коммитит от имени и email из вашего `git config` на хосте. Чтобы войти в GitHub отдельным аккаунтом, откройте shell контейнера (`ai-box --shell ИМЯ`) и выполните `gh auth login --with-token`, передав токен через stdin.
 
-**Копирование выделения мышью.** Ядро WSL2 называется `…-microsoft-standard-WSL2`, поэтому Claude Code в контейнере считает, что работает в WSL, и копирует выделенный текст через `powershell.exe`. В образе вместо него лежит `powershell-clipboard.sh`: он пропускает только два вызова Claude Code (`Set-Clipboard` и `Get-Clipboard -Raw`), а на всё остальное отвечает, что PowerShell недоступен. Эти вызовы через мост хоста (`host-bridge.py`, инструмент `clipboard`) выполняет Windows PowerShell хоста с теми же фиксированными скриптами. Только так скопированное попадает в журнал буфера обмена Windows (Win+V): текст, пришедший через синхронизацию буфера X11/WSLg, в журнал не записывается. Если мост недоступен, используется `xclip` на проброшенном X11/WSLg (см. «Antigravity CLI» ниже). Если после обновления Claude Code копирование снова пропало, сверьте строки скриптов в `tests/integrations.py` с новой версией.
+**Буфер обмена Wayland.** Если на Linux-хосте заданы `WAYLAND_DISPLAY` и доступны `wl-copy` и `wl-paste` (пакет `wl-clipboard`), запустите новый сеанс `ai-box`. Выделите текст мышью в Claude Code и вставьте его в приложение хоста. В обратную сторону поддерживаются текст и PNG (Ctrl+V в Claude Code). Профиль может читать общий буфер хоста. Мост обрабатывает запросы Claude Code к `xclip -selection clipboard`, остальные вызовы, включая `PRIMARY`, выполняет системный `xclip`. Сокет Wayland в контейнер не передаётся.
+
+**Копирование выделения мышью в WSL.** Ядро WSL2 называется `…-microsoft-standard-WSL2`, поэтому Claude Code в контейнере считает, что работает в WSL, и копирует выделенный текст через `powershell.exe`. В образе вместо него лежит `powershell-clipboard.sh`: он пропускает только два вызова Claude Code (`Set-Clipboard` и `Get-Clipboard -Raw`), а на всё остальное отвечает, что PowerShell недоступен. Эти вызовы через мост хоста (`host-bridge.py`, инструмент `clipboard`) выполняет Windows PowerShell хоста с теми же фиксированными скриптами. Только так скопированное попадает в журнал буфера обмена Windows (Win+V): текст, пришедший через синхронизацию буфера X11/WSLg, в журнал не записывается. Если мост недоступен, используется `xclip` на проброшенном X11/WSLg (см. «Antigravity CLI» ниже). Если после обновления Claude Code копирование снова пропало, сверьте строки скриптов в `tests/integrations.py` с новой версией.
 
 **Цвета терминала.** При интерактивном запуске `ai-box` передаёт в контейнер `TERM`, `COLORTERM`, `TERM_PROGRAM`, `TERM_PROGRAM_VERSION`, `WT_SESSION` и `VTE_VERSION` хоста. Без них Docker ставит `TERM=xterm`, агенты переходят на 16 цветов, и, например, маскот Claude Code становится базовым зелёным цветом терминала. Если для `TERM` хоста в образе нет terminfo, entrypoint заменяет его на `xterm-256color`.
 
@@ -52,6 +54,25 @@ mise use java@temurin-21
 - Для Antigravity CLI (`ai-box-agy`) настройка `Command` применяется только в режиме **терминала** Orca. Встроенный чат (Native Chat), обнаружение моделей и индикатор квот (Usage Gauge) в самой Orca игнорируют `Command` (`ignoreAgentCommandSetting: true`) и запускают хостовый `agy` напрямую, предварительно проверяя хостовый токен `~/.gemini/antigravity-cli/antigravity-oauth-token`.
 - Для Claude Code (`ai-box-claude`) Native Chat (`claude-sdk`) учитывает настроенный `Command`, а индикатор квот Orca читает каталоги хоста `~/.claude` напрямую.
 - Токены OAuth и **состояние агента** профилей намеренно не копируются на хост или в Windows ради UI Orca ([ADR 0002](adr/0002-profile-isolation.md)).
+
+### Computer Use в Hyprland
+
+В локальном сеансе мост дополняет `orca computer list-apps` окнами Hyprland ([ADR 0006](adr/0006-hyprland-host-bridge.md)). На хосте нужны Hyprland с Lua-диспетчерами (проверено на 0.57.2), `hyprctl`, `grim` и `wtype`. Запустите `ai-box` из графической сессии. Выберите PID из списка и подставьте его вместо 1234.
+
+```bash
+orca computer list-apps --json
+orca computer list-windows --app pid:1234
+orca computer get-app-state --app pid:1234 --json
+```
+
+Если окон несколько, укажите `--window-id hypr-…` из списка Hyprland. Для окон из дерева доступности сохраняются селекторы Orca. Для селекторов Orca мост сверяет PID и заголовок, для Hyprland проверяет стабильный ID. При неоднозначности ввод отменяется. Для окон без дерева доступности используйте координаты от левого верхнего угла окна. Например, для активного тестового окна с полем ввода в точке (85, 90) выполните
+
+```bash
+orca computer click --app pid:1234 --x 85 --y 90
+printf '%s' 'Пример' | orca computer type-text --app pid:1234 --text-stdin
+```
+
+Клик перемещает настоящий курсор. Перед вводом мост проверяет фокус. Чтобы разрешить переключение окна, добавьте `--restore-window`. Во время ввода не переключайте окна. Снимок видимой области может захватить перекрывающие окна. Если после действия не удалось получить снимок, проверьте состояние перед повтором. Действия по `--element-index`, дополнительные параметры вроде `--modifiers` и команды для удалённых окружений обрабатывает сама Orca.
 
 ## Старые сессии Claude Code
 
