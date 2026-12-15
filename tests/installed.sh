@@ -59,4 +59,5 @@ test -z "$(find /opt/agy -writable -type f 2>/dev/null)"
 [[ "$(readlink -f "$(command -v rtk)")" == /usr/local/bin/rtk ]]
 [[ "$(rtk --version)" == "rtk ${EXPECTED_RTK_VERSION:-1.3.0}" ]]
 test "$RTK_TELEMETRY_DISABLED" = 1
-printf 'PASS: agent user/home, required commands, removed packages absent, ClawGod/native Claude, pinned Antigravity CLI and RTK outside home, UTF-8, nonroot Go\n'
+test "$ORCA_CLI_COMMAND" = orca
+printf 'PASS: agent user/home, required commands, removed packages absent, ClawGod/native Claude, pinned Antigravity CLI and RTK outside home, ORCA_CLI_COMMAND, UTF-8, nonroot Go\n'

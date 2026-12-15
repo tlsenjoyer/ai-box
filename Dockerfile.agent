@@ -116,6 +116,8 @@ COPY host-bridge.py /usr/local/lib/ai-box/host-bridge.py
 RUN chmod +x /usr/local/lib/ai-box/host-bridge.py \
     && for tool in host-connect host-mcp ping orca xclip; do ln -sf /usr/local/lib/ai-box/host-bridge.py /usr/local/bin/$tool; done \
     && ln -sf /usr/local/lib/ai-box/host-bridge.py /usr/local/lib/ai-box/clipboard
+# Orca's skill stubs pick ORCA_CLI_COMMAND first; otherwise on Linux they pick orca-ide, which the container lacks.
+ENV ORCA_CLI_COMMAND=orca
 RUN rm -f /etc/localtime && cp /usr/share/zoneinfo/Etc/UTC /etc/localtime
 COPY powershell-clipboard.sh /usr/local/bin/powershell.exe
 COPY ensure-locale.sh /usr/local/bin/ensure-locale.sh
