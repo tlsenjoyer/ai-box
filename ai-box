@@ -148,11 +148,8 @@ def tmux_window_title(title, enabled):
         return
     saved_auto, saved_name = state.stdout.rstrip('\r\n').split('\t', 1)
     try:
-        subprocess.run(['tmux', 'rename-window', '-t', pane, '--', title], capture_output=True)
-    except OSError:
-        yield
-        return
-    try:
+        with contextlib.suppress(OSError):
+            subprocess.run(['tmux', 'rename-window', '-t', pane, '--', title], capture_output=True)
         yield
     finally:
         mode = 'on' if saved_auto in ('1', 'on') else 'off'

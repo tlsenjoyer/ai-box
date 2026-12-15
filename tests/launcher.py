@@ -110,6 +110,9 @@ with open(os.environ['CALLS'] + '.tmux', 'a') as f:
     f.write(json.dumps(sys.argv[1:]) + '\\n')
 if sys.argv[1:2] == ['display-message']:
     print(os.environ.get('FAKE_TMUX_STATE', '1\\tbash'))
+elif sys.argv[1:2] == ['rename-window'] and sys.argv[-1] == os.environ.get('FAKE_SLOW_TITLE'):
+    import time
+    time.sleep(0.5)
 ''')
         for tool in self.bin.iterdir():
             tool.chmod(0o755)
@@ -748,7 +751,7 @@ if sys.argv[1:2] == ['display-message']:
         if pid == 0:
             os.chdir(self.cwd)
             os.execve(str(self.link), [str(self.link), 'work'],
-                      self.env(TMUX='/tmp/tmux,1,0', TMUX_PANE='%7', FAKE_TMUX_STATE='1\tzsh', FAKE_RUN_DELAY='5'))
+                      self.env(TMUX='/tmp/tmux,1,0', TMUX_PANE='%7', FAKE_TMUX_STATE='1\tzsh', FAKE_SLOW_TITLE='work'))
         deadline = time.time() + 10
         while time.time() < deadline:
             if any(c[:1] == ['rename-window'] for c in self.read_tmux_calls()):
