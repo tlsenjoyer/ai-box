@@ -1,0 +1,4 @@
+# Extra Debian packages baked into the agent image, one per line; `#` starts a comment.
+# `ai-box-apt install PACKAGE` (or `sudo apt-get install PACKAGE`) inside the agent installs the package
+# into the running container and, on success, appends it here; the next ai-box start rebuilds the image.
+# Every profile shares the image, so a package added from one profile is available in all of them.

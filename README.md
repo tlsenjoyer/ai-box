@@ -76,6 +76,6 @@ ai-box --default claude ИМЯ  # профиль для ai-box-claude / ai-box-a
 - [Профили и промежуточные прокси](docs/profiles.md): все настройки профиля, все команды, подписки Mihomo.
 - [Что видят серверы Anthropic и Google](docs/privacy.md): что ai-box скрывает и что не может скрыть.
 - [Порты, доступ к хосту и SSH](docs/host-access.md)
-- [Агенты и инструменты](docs/agents-and-tools.md): рантаймы, Orca, импорт старых сессий, MCP, буфер обмена.
+- [Агенты и инструменты](docs/agents-and-tools.md): рантаймы, системные пакеты (`ai-box-apt`), Orca, импорт старых сессий, MCP, буфер обмена.
 - [Проверки](docs/testing.md) и [журнал приёмки](CHECKS.md)
 - Архитектурные решения: [docs/adr/](docs/adr/)

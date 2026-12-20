@@ -156,6 +156,17 @@ Claude Code 2.1.337 (`ai-box-claude`, профиль `cc1`) в Windows Terminal,
 | Statusline | PASS | Пользователь видит statusline в сеансе Claude Code |
 | `~/.claude/CLAUDE.md` без `~/Shared` | PASS | `grep -c Shared` → 0 |
 
+## Системные пакеты и браузерные тесты без root — 2026-12-20
+
+| Проверка | Результат | Доказательство |
+|---|---|---|
+| Сборка образа с зависимостями Chromium | PASS | `DOCKER_BUILDKIT=1 docker build -f Dockerfile.agent -t ai-box-agent:pw-check .` (код 0); слой `playwright@1.64.1 install-deps chromium` |
+| `tests/installed.sh` с проверкой библиотек Chromium | PASS | В контейнере без сети, включая `libatk-1.0`, `libatk-bridge-2.0`, `libatspi`, `libXcomposite`, `libXdamage`, `libgbm`, `libnss3`, `libasound`, `libxkbcommon` |
+| `npm run smoke` реального проекта (Playwright 1.64.1, chromium-headless-shell v1248) от пользователя `agent` | PASS | Контейнер без сети, браузер скопирован из `~/.cache/ms-playwright`: 7/7. В старом образе те же тесты падали на `libatk-1.0.so.0` |
+| `tests/apt.py` (6) и `tests/launcher.py` (83) | PASS | Имена пакетов проверяются до вызова Docker; `docker exec --privileged -u root` в свой контейнер (id из `/proc/self/mountinfo`); запись только после успеха, без дублей; `sudo` пропускает только `apt/apt-get install` |
+| Установка в живом контейнере | PASS | Образ `ai-box-agent:pw-check`, `--cap-drop ALL`, `no-new-privileges`, UID 1000: `sudo apt-get install -y cowsay` поставил пакет и записал его в список; `ai-box-apt install no-such-pkg-xyz` упал и ничего не записал |
+| Пакет из списка попадает в образ | PASS | Временная копия контекста с `cowsay` в `packages/apt.txt`: пересобран только последний слой, `cowsay` работает в образе без сети; `build_key` лаунчера меняется при изменении списка |
+
 ## Повторение офлайн сетевых проверок
 
 Не запускайте `resolve.sh` сразу после `firewall.sh`: Docker повторно выдаёт тот же адрес, и запоздалый ответ `1.1.1.1` на положительный контроль предыдущего контейнера порождает одиночный RST, который `resolve.sh` честно считает пакетом (воспроизведено; отдельно или после другого теста проходит).

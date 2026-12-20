@@ -5,9 +5,16 @@ test "$(id -u)" -ne 0
 test "$(id -un)" = agent
 test "$HOME" = /home/agent
 test ! -e /home/claude && test ! -L /home/claude
-for command in rg fd tree ast-grep ctags jq yq htmlq pup pandoc sqlite3 curl http wget lynx w3m nc socat dig git gh gcc g++ make pip3 uv node npm bwrap tmux expect shellcheck pdftotext ffmpeg convert ansible vim nvim ssh scp sftp rsync openssl ip ps killall file less unzip zip xz zstd python3 pkg-config pnpm gitleaks yt-dlp psql go gofmt docker orca ping rtk mise xclip powershell.exe; do
+for command in rg fd tree ast-grep ctags jq yq htmlq pup pandoc sqlite3 curl http wget lynx w3m nc socat dig git gh gcc g++ make pip3 uv node npm bwrap tmux expect shellcheck pdftotext ffmpeg convert ansible vim nvim ssh scp sftp rsync openssl ip ps killall file less unzip zip xz zstd python3 pkg-config pnpm gitleaks yt-dlp psql go gofmt docker orca ping rtk mise xclip powershell.exe ai-box-apt; do
     command -v "$command" >/dev/null || { echo "FAIL: missing $command"; exit 1; }
 done
+# Shared libraries Playwright's Chromium needs; the agent cannot apt-get them without root.
+for lib in libatk-1.0.so.0 libatk-bridge-2.0.so.0 libatspi.so.0 libXcomposite.so.1 libXdamage.so.1 libgbm.so.1 libnss3.so libasound.so.2 libxkbcommon.so.0; do
+    ldconfig -p | grep -Fq "$lib" || { echo "FAIL: missing Chromium library $lib"; exit 1; }
+done
+# sudo is the ai-box-apt shim: it refuses anything but apt installs and points to ai-box-apt.
+test "$(readlink -f "$(command -v sudo)")" = /usr/local/lib/ai-box/ai-box-apt.py
+if sudo true 2>/dev/null; then echo "FAIL: sudo must refuse non-apt commands"; exit 1; fi
 for removed in tesseract java javac; do
     if command -v "$removed" >/dev/null 2>&1; then
         echo "FAIL: unexpected removed command $removed"

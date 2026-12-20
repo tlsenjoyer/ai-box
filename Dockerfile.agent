@@ -110,6 +110,14 @@ RUN test "$(uname -m)" = x86_64 \
     && rm -f /tmp/rtk.tar.gz /tmp/rtk \
     && test "$(rtk --version)" = "rtk $RTK_VERSION"
 ENV RTK_TELEMETRY_DISABLED=1
+# System libraries and fonts for Playwright's Chromium, so the agent can run browser tests without root.
+# The browser itself is not baked in: each project's Playwright downloads its matching build into ~/.cache.
+# The pinned Playwright version only picks the apt package list; any recent version needs the same libraries.
+ARG PLAYWRIGHT_DEPS_VERSION=1.64.1
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,target=/var/lib/apt,sharing=locked \
+    --mount=type=cache,target=/root/.npm \
+    npx -y "playwright@${PLAYWRIGHT_DEPS_VERSION}" install-deps chromium
 RUN printf 'Host *\n    ProxyCommand /usr/local/bin/host-connect %%h %%p\n' > /etc/ssh/ssh_config.d/ai-box.conf
 COPY session-import.py /usr/local/lib/ai-box/session-import.py
 COPY host-bridge.py /usr/local/lib/ai-box/host-bridge.py
@@ -122,6 +130,16 @@ RUN rm -f /etc/localtime && cp /usr/share/zoneinfo/Etc/UTC /etc/localtime
 COPY powershell-clipboard.sh /usr/local/bin/powershell.exe
 COPY ensure-locale.sh /usr/local/bin/ensure-locale.sh
 COPY agent-entrypoint.sh /usr/local/bin/agent-entrypoint
+COPY ai-box-apt.py /usr/local/lib/ai-box/ai-box-apt.py
+RUN chmod 755 /usr/local/lib/ai-box/ai-box-apt.py \
+    && ln -sf /usr/local/lib/ai-box/ai-box-apt.py /usr/local/bin/ai-box-apt \
+    && ln -sf /usr/local/lib/ai-box/ai-box-apt.py /usr/local/bin/sudo
+# Packages the agent added with ai-box-apt. Kept last so a new package rebuilds only this layer.
+COPY packages/apt.txt /usr/local/lib/ai-box/apt-packages.txt
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,target=/var/lib/apt,sharing=locked \
+    packages=$(sed 's/#.*//' /usr/local/lib/ai-box/apt-packages.txt | xargs) \
+    && if [ -n "$packages" ]; then apt-get update && apt-get install -y --no-install-recommends $packages; fi
 USER agent
 WORKDIR /workspace
 ENTRYPOINT ["/usr/local/bin/agent-entrypoint"]

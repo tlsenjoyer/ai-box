@@ -80,6 +80,8 @@ services:
       - ${HOST_BRIDGE_DIR:?Start using ai-box}:/run/ai-box-host:ro
       - /var/run/docker.sock:/var/run/docker.sock
       - agent-home:/home/agent
+      # Read-write so ai-box-apt can record packages for the next image build.
+      - ./packages:/etc/ai-box/packages
       - mise-data:/opt/mise
       - ./resolv.conf:/etc/resolv.conf:ro
       - /usr/share/zoneinfo/${TZ:?Start using ai-box}:/etc/localtime:ro
