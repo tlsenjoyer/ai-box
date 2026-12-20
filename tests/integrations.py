@@ -168,10 +168,10 @@ class Integrations(unittest.TestCase):
             self.assertNotEqual(bad.returncode, 0)
             self.assertEqual((tmp / 'actions').read_text(), 'target')
 
-    def bridge(self, tmp, **env):
+    def bridge(self, tmp, release='test', **env):
         path = tmp / 'control.sock'
         linux = ('import runpy,sys,os; '
-                 'os.uname=lambda: os.uname_result(("Linux","test","linux","test","x86_64")); '
+                 f'os.uname=lambda: os.uname_result(("Linux","test","{release}","test","x86_64")); '
                  'sys.argv=sys.argv[1:]; runpy.run_path(sys.argv[0],run_name="__main__")')
         server = subprocess.Popen(['python3', '-c', linux, str(ROOT / 'host-bridge.py'), '--serve', str(path)],
                                   env={**os.environ, 'PATH': f'{tmp}:' + os.environ['PATH'], **env})
@@ -208,6 +208,56 @@ class Integrations(unittest.TestCase):
             self.assertEqual(clip('-o'), text)
             self.assertEqual(clip('-o', '-t', 'TARGETS'), b'image/png\n')
             self.assertEqual(clip('-t', 'image/png', '-o'), b'PNG\0')
+            self.assertEqual(run('xclip', '-in', '-selection', 'clipboard', data=b'hi').returncode, 0)
+            self.assertEqual(run('xclip', '-out', '-selection', 'clipboard').stdout, b'hi')
+
+    def test_wsl_xclip_uses_windows_clipboard(self):
+        # Antigravity CLI pastes images with xclip TARGETS and image/png; under WSL the WSLg X11 clipboard
+        # carries no images and can hang, so these calls go to the fixed Windows PowerShell scripts.
+        with tempfile.TemporaryDirectory() as raw:
+            tmp = Path(raw)
+            (tmp / 'powershell.exe').write_text(
+                '#!/bin/sh\nfor a; do last=$a; done\n'
+                f'readlink /proc/self/fd/0 > {tmp}/stdin\n'
+                'case $last in\n'
+                f'  *Set-Clipboard*) cat > {tmp}/text;;\n'
+                f'  *Get-Clipboard*) cat {tmp}/text; printf "\\r\\n";;\n'
+                '  *ContainsImage*) printf "TARGETS\\r\\nimage/png\\r\\n";;\n'
+                f'  *GetImage*) [ -e {tmp}/no-image ] && exit 1; printf "UE5HAA==\\r\\n";;\n'
+                'esac\n')
+            (tmp / 'powershell.exe').chmod(0o755)
+            run = self.bridge(tmp, release='6.6.87.2-microsoft-standard-WSL2')
+            self.assertTrue((tmp / 'windows-clipboard').exists())
+            def clip(*args, **kw):
+                result = run('xclip', '-selection', 'clipboard', *args, **kw)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                return result.stdout
+            clip('-i', data='строка 1\r\nстрока 2'.encode())
+            self.assertEqual((tmp / 'text').read_bytes(), 'строка 1\r\nстрока 2'.encode())
+            self.assertEqual(clip('-o'), 'строка 1\nстрока 2'.encode())
+            # Windows PowerShell waits for the end of a redirected standard input, so reads get /dev/null.
+            self.assertEqual((tmp / 'stdin').read_text().strip(), '/dev/null')
+            self.assertEqual(clip('-t', 'TARGETS', '-o'), b'TARGETS\nimage/png\n')
+            self.assertEqual(clip('-t', 'image/png', '-o'), b'PNG\0')
+            self.assertEqual(run('xclip', '-in', '-selection', 'clipboard', data=b'agy text').returncode, 0)
+            self.assertEqual(run('xclip', '-out', '-selection', 'clipboard').stdout, b'agy text')
+            open_stdin = subprocess.Popen(
+                ['python3', '-c',
+                 'import runpy,sys; sys.exit(runpy.run_path(sys.argv[1])["client"]('
+                 'sys.argv[2], sys.argv[3], sys.argv[4:]))',
+                 str(ROOT / 'host-bridge.py'), str(tmp / 'control.sock'),
+                 'xclip', '-selection', 'clipboard', '-t', 'TARGETS', '-o'],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            try:
+                self.assertEqual(open_stdin.wait(timeout=5), 0)
+                self.assertEqual(open_stdin.stdout.read(), b'TARGETS\nimage/png\n')
+            finally:
+                open_stdin.stdin.close()
+                open_stdin.stdout.close()
+                open_stdin.stderr.close()
+            (tmp / 'no-image').touch()
+            result = run('xclip', '-selection', 'clipboard', '-t', 'image/png', '-o')
+            self.assertEqual((result.returncode, result.stdout), (1, b''))
 
     def test_host_transport(self):
         with tempfile.TemporaryDirectory() as raw:
@@ -432,6 +482,8 @@ class Integrations(unittest.TestCase):
                 self.assertEqual((tmp / 'args').read_text().splitlines()[-1], self.GET_SCRIPT)
                 call(['image'])
                 self.assertIn('[System.Windows.Forms.Clipboard]::GetImage()', (tmp / 'args').read_text().splitlines()[-1])
+                call(['types'])
+                self.assertIn('ContainsImage()', (tmp / 'args').read_text().splitlines()[-1])
                 for args in (['set', 'extra'], ['Remove-Item C:\\'], []):
                     with self.subTest(args=args):
                         self.assertEqual(call(args)[b'X'], b'1')

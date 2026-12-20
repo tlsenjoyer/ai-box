@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Private Unix-socket transport for the explicitly allowed host tools."""
+import base64
 import json
 import getopt
+import io
 import ipaddress
 import os
 from pathlib import Path, PurePosixPath
@@ -26,7 +28,25 @@ CLIPBOARD_SCRIPTS = {
               '$i = [System.Windows.Forms.Clipboard]::GetImage(); if ($null -eq $i) { exit 1 }; '
               '$ms = New-Object System.IO.MemoryStream; $i.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png); '
               '[Convert]::ToBase64String($ms.ToArray())'),
+    # xclip TARGETS for Antigravity CLI's image paste under WSL, where the WSLg X11 clipboard can hang.
+    'types': ('Add-Type -AssemblyName System.Windows.Forms; $c = [System.Windows.Forms.Clipboard]; "TARGETS"; '
+              'if ($c::ContainsImage()) { "image/png" }; '
+              'if ($c::ContainsText()) { "UTF8_STRING"; "text/plain;charset=utf-8" }'),
 }
+# Only these clipboard calls read standard input; the rest get /dev/null, since Windows PowerShell with
+# a redirected standard input waits for its end before exiting.
+CLIPBOARD_INPUT = {'set', 'copy'}
+# xclip -selection clipboard arguments the bridge serves; others go to the system xclip.
+XCLIP_OPERATIONS = {
+    (): 'copy', ('-i',): 'copy', ('-in',): 'copy',
+    ('-o',): 'text', ('-out',): 'text',
+    ('-o', '-t', 'TARGETS'): 'types', ('-t', 'TARGETS', '-o'): 'types',
+    ('-out', '-t', 'TARGETS'): 'types', ('-t', 'TARGETS', '-out'): 'types',
+    ('-o', '-t', 'image/png'): 'png', ('-t', 'image/png', '-o'): 'png',
+    ('-out', '-t', 'image/png'): 'png', ('-t', 'image/png', '-out'): 'png',
+}
+# The same operations through the fixed Windows PowerShell scripts.
+WINDOWS_XCLIP = {'copy': 'set', 'text': 'get', 'types': 'types', 'png': 'image'}
 WAYLAND_CLIPBOARD = {
     'copy': ['wl-copy', '--type', 'text/plain;charset=utf-8'],
     'text': ['wl-paste', '--no-newline', '--type', 'text'],
@@ -105,6 +125,10 @@ OUTPUT_PATH = re.compile(r'"(?:[^"\\\n]|\\.)*"'
 
 def on_wsl():
     return 'microsoft' in os.uname().release.lower()
+
+
+def windows_powershell():
+    return shutil.which('powershell.exe') or (WINDOWS_POWERSHELL if os.path.isfile(WINDOWS_POWERSHELL) else None)
 
 
 def orca_binary(environ=os.environ, home=None, wsl=None):
@@ -436,20 +460,23 @@ def handle(conn):
                 binary = sys.executable
         if tool == 'ping':
             args = ping_args(args)
-        if tool == 'clipboard' and len(args) == 1 and args[0] in WAYLAND_CLIPBOARD:
-            if not (BRIDGE_DIR / 'wayland-clipboard').exists():
+        wayland = (BRIDGE_DIR / 'wayland-clipboard').exists()
+        if tool == 'clipboard' and len(args) == 1 and args[0] in WAYLAND_CLIPBOARD and (wayland or args[0] not in CLIPBOARD_SCRIPTS):
+            if not wayland:
                 raise Refused('Wayland clipboard unavailable')
             binary, *args = WAYLAND_CLIPBOARD[args[0]]
         elif tool == 'clipboard':
             if len(args) != 1 or args[0] not in CLIPBOARD_SCRIPTS:
-                raise ValueError('clipboard takes set, get or image')
-            binary = shutil.which('powershell.exe') or (WINDOWS_POWERSHELL if os.path.isfile(WINDOWS_POWERSHELL) else None)
+                raise ValueError('clipboard takes set, get, image or types')
+            binary = windows_powershell()
             # Windows Forms clipboard access needs a single-threaded apartment.
             args = ['-NoProfile', '-NonInteractive', '-Sta', '-Command', CLIPBOARD_SCRIPTS[args[0]]]
             cwd = '/mnt/c' if Path('/mnt/c').is_dir() else cwd  # avoids the UNC working-directory warning
         if not binary:
             raise ValueError('host tool unavailable')
-        process = subprocess.Popen([binary, *args], cwd=cwd if Path(cwd).is_dir() else os.getcwd(), stdin=subprocess.PIPE,
+        reads_input = tool != 'clipboard' or request['args'][0] in CLIPBOARD_INPUT
+        process = subprocess.Popen([binary, *args], cwd=cwd if Path(cwd).is_dir() else os.getcwd(),
+                                   stdin=subprocess.PIPE if reads_input else subprocess.DEVNULL,
                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         CHILDREN.add(process)
         lock = threading.Lock()
@@ -492,7 +519,8 @@ def handle(conn):
             finally:
                 process.stdin.close()
 
-        threading.Thread(target=input_data, daemon=True).start()
+        if process.stdin:
+            threading.Thread(target=input_data, daemon=True).start()
         readers = [threading.Thread(target=output, args=(process.stdout, b'O')),
                    threading.Thread(target=output, args=(process.stderr, b'E'))]
         for reader in readers:
@@ -531,6 +559,9 @@ def serve(path):
     os.umask(0o077)
     if not on_wsl() and os.environ.get('WAYLAND_DISPLAY') and shutil.which('wl-copy') and shutil.which('wl-paste'):
         (BRIDGE_DIR / 'wayland-clipboard').touch()
+    if on_wsl() and windows_powershell():
+        # The WSLg X11 clipboard carries no images and can stop answering, so xclip goes to Windows.
+        (BRIDGE_DIR / 'windows-clipboard').touch()
     with socket.socket(socket.AF_UNIX) as server:
         server.bind(path + '.pending')
         server.listen(16)
@@ -545,21 +576,59 @@ def serve(path):
             threading.Thread(target=handle, args=(conn,), daemon=True).start()
 
 
+def xclip_operation(args):
+    """Return the bridged clipboard operation for xclip -selection clipboard, or None."""
+    for i in range(len(args) - 1):
+        if args[i] == '-selection' and args[i + 1] == 'clipboard':
+            return XCLIP_OPERATIONS.get(tuple(args[:i] + args[i + 2:]))
+    return None
+
+
 def client(path, tool, args):
     if tool == 'xclip':
         # Claude Code also writes PRIMARY. Leave it and other X11 operations to xclip.
-        operation = None
-        if args[:2] == ['-selection', 'clipboard'] and Path(path).with_name('wayland-clipboard').exists():
-            operation = {
-                (): 'copy', ('-i',): 'copy', ('-o',): 'text',
-                ('-o', '-t', 'TARGETS'): 'types', ('-t', 'TARGETS', '-o'): 'types',
-                ('-o', '-t', 'image/png'): 'png', ('-t', 'image/png', '-o'): 'png',
-            }.get(tuple(args[2:]))
-        if not operation:
+        operation = xclip_operation(args)
+        if operation and Path(path).with_name('wayland-clipboard').exists():
+            tool, args = 'clipboard', [operation]
+        elif operation and Path(path).with_name('windows-clipboard').exists():
+            return windows_xclip(path, operation)
+        else:
             os.execv('/usr/bin/xclip', ['xclip', *args])
-        tool, args = 'clipboard', [operation]
     if tool == 'ping':
         args = ping_args(args, resolve=True)
+    send_stdin = tool != 'clipboard' or (len(args) == 1 and args[0] in CLIPBOARD_INPUT)
+    return request_tool(path, tool, args, send_stdin=send_stdin)
+
+
+def windows_xclip(path, operation):
+    """Serve an xclip clipboard call from the Windows PowerShell scripts, converting to what xclip prints."""
+    output = io.BytesIO()
+    pwsh_op = WINDOWS_XCLIP[operation]
+    code = request_tool(path, 'clipboard', [pwsh_op], stdout=output, send_stdin=pwsh_op in CLIPBOARD_INPUT)
+    data = output.getvalue()
+    if operation == 'png':
+        if code == 0 and data.strip():
+            try:
+                decoded = base64.b64decode(data)
+            except ValueError:
+                decoded = b''
+            if decoded:
+                sys.stdout.buffer.write(decoded)
+                sys.stdout.buffer.flush()
+                return 0
+        sys.stderr.write('Error: target image/png not available\n')
+        return 1
+    if operation in ('text', 'types'):
+        # PowerShell ends its output with CRLF and writes CRLF line breaks.
+        data = data.removesuffix(b'\r\n') if operation == 'text' else data
+        data = data.replace(b'\r\n', b'\n')
+    sys.stdout.buffer.write(data)
+    sys.stdout.buffer.flush()
+    return code
+
+
+def request_tool(path, tool, args, stdout=None, send_stdin=True):
+    stdout = stdout or sys.stdout.buffer
     with socket.socket(socket.AF_UNIX) as conn:
         conn.connect(path)
         request = json.dumps(dict(tool=tool, args=args, cwd=os.getcwd())).encode()
@@ -573,13 +642,16 @@ def client(path, tool, args):
             except OSError:
                 pass
 
-        threading.Thread(target=send_input, daemon=True).start()
+        if send_stdin:
+            threading.Thread(target=send_input, daemon=True).start()
+        else:
+            conn.shutdown(socket.SHUT_WR)
         while True:
             kind = receive(conn, 1)
             data = receive(conn, struct.unpack('!I', receive(conn, 4))[0])
             if kind == b'X':
                 return int(data)
-            out = sys.stdout.buffer if kind == b'O' else sys.stderr.buffer
+            out = stdout if kind == b'O' else sys.stderr.buffer
             out.write(data)
             out.flush()
 

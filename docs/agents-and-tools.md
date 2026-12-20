@@ -33,7 +33,7 @@ mise use java@temurin-21
 Профиль с `AGENT=agy` запускает Antigravity CLI в том же образе. Импорт сессий для него не поддерживается.
 
 - **Вход и телеметрия** — см. [README](../README.md#antigravity-cli).
-- **Вставка скриншотов.** Если на хосте доступен локальный сокет X11/WSLg (`/tmp/.X11-unix/X*` или `/mnt/wslg/.X11-unix/X0`), `ai-box` автоматически пробрасывает его и переменную `DISPLAY` в контейнер (где установлен `xclip`), чтобы буфер обмена работал в CLI-агентах. Картинки WSLg в X11 не синхронизирует (проверено 2026-12-15: после копирования картинки в Windows `TARGETS` содержит только текстовые форматы), поэтому в WSL вставка картинок через `xclip` не работает. Claude Code получает их через PowerShell (см. выше).
+- **Вставка скриншотов.** На Linux/X11 `ai-box` автоматически пробрасывает локальный сокет X11 (`/tmp/.X11-unix/X*`) и `DISPLAY` в контейнер (где установлен `xclip`). На Wayland `host-bridge.py` обрабатывает запросы к `xclip -selection clipboard` через `wl-copy`/`wl-paste`. В WSL `host-bridge.py` перенаправляет `xclip -selection clipboard` (текст, `TARGETS`, `image/png`) в Windows PowerShell (WSLg не синхронизирует картинки в X11, а его X11-буфер может зависать), поэтому вставка картинок работает и в Antigravity CLI.
 - **Обновление.** Версия зафиксирована в `Dockerfile.agent` (`AGY_VERSION`, `AGY_URL`, `AGY_SHA512`). Новые значения возьмите из [манифеста](https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_amd64.json) и пересоберите образ.
 
 ## Orca
