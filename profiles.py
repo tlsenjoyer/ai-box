@@ -20,7 +20,7 @@ CLAUDE_BLOCKED_DOMAINS = 'datadoghq.com,browser-intake-us5-datadoghq.com,sentry.
 AGENTS = {'claude': 'Claude Code', 'agy': 'Antigravity CLI'}
 # Lowercase only: the name becomes part of a Compose project name, which must be lowercase.
 NAME_RE = re.compile(r'^[a-z0-9][a-z0-9-]*$')
-DEFAULT_MOUNTS = '~/dev,~/.ssh:/home/agent/.ssh,~/.orca,~/.codex/sessions:ro'
+DEFAULT_MOUNTS = '~/dev,~/.ssh:/home/agent/.ssh,~/.orca,~/.codex/sessions:ro,~/.cache/ms-playwright:/home/agent/.cache/ms-playwright'
 
 
 class Setting:

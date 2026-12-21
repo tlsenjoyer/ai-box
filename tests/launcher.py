@@ -7,6 +7,7 @@ from pathlib import Path
 import pty
 import re
 import select
+import shutil
 import signal
 import socket
 import stat
@@ -216,7 +217,7 @@ elif sys.argv[1:2] == ['rename-window'] and sys.argv[-1] == os.environ.get('FAKE
         self.assertNotIn('PROJECTS_DIR', text)
         self.assertNotIn('HOST_SSH_DIR', text)
         # Defaults are visible but commented out.
-        self.assertIn('\n#MOUNTS=~/dev,~/.ssh:/home/agent/.ssh,~/.orca,~/.codex/sessions:ro\n', text)
+        self.assertIn('\n#MOUNTS=~/dev,~/.ssh:/home/agent/.ssh,~/.orca,~/.codex/sessions:ro,~/.cache/ms-playwright:/home/agent/.cache/ms-playwright\n', text)
         self.assertIn('\n#TZ=Europe/Amsterdam\n', text)
         self.assertIn('\n#BOX_LOCALE=en_US.UTF-8\n', text)
         self.assertIn('\n#ALLOW_SHARED_PROXY=0\n', text)
@@ -480,13 +481,18 @@ elif sys.argv[1:2] == ['rename-window'] and sys.argv[-1] == os.environ.get('FAKE
 
     def test_mounts_default_skips_missing_and_maps_existing(self):
         self.profile('work')
+        pw_cache = self.home / '.cache' / 'ms-playwright'
+        self.assertFalse(pw_cache.exists())
         # ~/dev and ~/.ssh exist in setUp; ~/.orca and ~/.codex/sessions do not.
+        # ~/.cache/ms-playwright is auto-created when configured rw in MOUNTS.
         result, calls = self.run_box('work')
         self.assertEqual(result.returncode, 37, result.stderr)
+        self.assertTrue(pw_cache.is_dir())
         mounts = self.run_mounts(self.final_run(calls))
         self.assertIn(f'{self.cwd}:{self.cwd}', mounts)
         self.assertIn(f'{self.home / "dev"}:{self.home / "dev"}:rw', mounts)
         self.assertIn(f'{self.home / ".ssh"}:/home/agent/.ssh:rw', mounts)
+        self.assertIn(f'{pw_cache}:/home/agent/.cache/ms-playwright:rw', mounts)
         self.assertFalse(any('.orca' in m or '.codex' in m for m in mounts), mounts)
         # Creating ~/.codex/sessions picks it up as :ro on the next launch.
         (self.home / '.codex' / 'sessions').mkdir(parents=True)
@@ -507,11 +513,26 @@ elif sys.argv[1:2] == ['rename-window'] and sys.argv[-1] == os.environ.get('FAKE
         mounts = self.run_mounts(self.final_run(calls))
         dev_targets = [m for m in mounts if m.split(':')[1] == str(self.home / 'dev')]
         self.assertEqual(len(dev_targets), 1, mounts)
-        # Empty MOUNTS disables extra mounts, keeping only WORKSPACE_DIR.
+        # Empty MOUNTS disables extra mounts, keeping only WORKSPACE_DIR and not creating Playwright cache.
+        pw_cache = self.home / '.cache' / 'ms-playwright'
+        shutil.rmtree(pw_cache, ignore_errors=True)
         self.profile('work', MOUNTS='')
         _, calls = self.run_box('work')
         mounts = self.run_mounts(self.final_run(calls))
         self.assertEqual(mounts, [f'{self.cwd}:{self.cwd}'])
+        self.assertFalse(pw_cache.exists())
+        # Read-only Playwright cache mount does not auto-create the missing host directory.
+        self.profile('work', MOUNTS='~/.cache/ms-playwright:/home/agent/.cache/ms-playwright:ro')
+        _, calls = self.run_box('work')
+        mounts = self.run_mounts(self.final_run(calls))
+        self.assertEqual(mounts, [f'{self.cwd}:{self.cwd}'])
+        self.assertFalse(pw_cache.exists())
+        # Shadowed Playwright cache target does not auto-create the missing host directory.
+        self.profile('work', MOUNTS='~/extra:/home/agent/.cache/ms-playwright:ro,~/.cache/ms-playwright:/home/agent/.cache/ms-playwright:rw')
+        _, calls = self.run_box('work')
+        mounts = self.run_mounts(self.final_run(calls))
+        self.assertFalse(pw_cache.exists())
+        self.assertIn(f'{self.home / "extra"}:/home/agent/.cache/ms-playwright:ro', mounts)
         # Invalid entries fail before Docker.
         for bad in ('~', str(self.home), str(self.home.parent), '/', 'relative/dir',
                     '~/dev:relative/target', '~/dev:rx', '~/dev,,~/extra', '~/dev:/a:rw:extra'):

@@ -690,6 +690,214 @@ class Integrations(unittest.TestCase):
                 server.terminate()
                 server.wait(timeout=5)
 
+    def load_bridge(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location('host_bridge', ROOT / 'host-bridge.py')
+        bridge = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(bridge)
+        return bridge
+
+    def test_orca_paste_sync_rules_and_hardlink_fallback(self):
+        import errno
+        from unittest import mock
+        bridge = self.load_bridge()
+        with tempfile.TemporaryDirectory() as raw:
+            tmp = Path(raw)
+            source = tmp / 'src'
+            mirror = tmp / 'mirror'
+            outside = tmp / 'secret.txt'
+            source.mkdir()
+            outside.write_text('outside')
+
+            # Valid single file and single-level directory (including a .tmp.* filename).
+            (source / 'orca-paste-123.png').write_bytes(b'png-data')
+            sub = source / 'orca-paste-dir'
+            sub.mkdir()
+            (sub / 'report.txt').write_text('hello')
+            (sub / '.tmp.note').write_text('keep')
+            (sub / 'evil-link').symlink_to(outside)
+
+            # Empty / symlink-only directory must not be mirrored.
+            empty_dir = source / 'orca-paste-empty'
+            empty_dir.mkdir()
+            (empty_dir / 'only-link').symlink_to(outside)
+
+            # Ignored entries: unrelated name, symlink, oversized file.
+            (source / 'unrelated.png').write_bytes(b'nope')
+            (source / 'orca-paste-link.png').symlink_to(outside)
+            (source / 'orca-paste-big.bin').write_bytes(b'0123456789ABCDEF')
+
+            # Leftover staging file in mirror must be pruned.
+            mirror.mkdir(parents=True, exist_ok=True)
+            (mirror / '.tmp.stale').write_text('stale')
+
+            # Non-matching UID mirrors nothing.
+            bridge.sync_orca_paste(source, mirror, max_size=10, uid=os.getuid() + 1)
+            self.assertEqual(list(mirror.iterdir()) if mirror.exists() else [], [])
+
+            # Matching UID mirrors only valid entries within max_size.
+            bridge.sync_orca_paste(source, mirror, max_size=10, uid=os.getuid())
+            self.assertEqual((mirror / 'orca-paste-123.png').read_bytes(), b'png-data')
+            self.assertEqual((mirror / 'orca-paste-dir' / 'report.txt').read_text(), 'hello')
+            self.assertEqual((mirror / 'orca-paste-dir' / '.tmp.note').read_text(), 'keep')
+            self.assertFalse((mirror / 'orca-paste-dir' / 'evil-link').exists())
+            self.assertFalse((mirror / 'orca-paste-empty').exists())
+            self.assertFalse((mirror / '.tmp.stale').exists())
+            self.assertFalse((mirror / 'unrelated.png').exists())
+            self.assertFalse((mirror / 'orca-paste-link.png').exists())
+            self.assertFalse((mirror / 'orca-paste-big.bin').exists())
+
+            # Deleting host file/dir removes mirrored copies.
+            (source / 'orca-paste-123.png').unlink()
+            (sub / 'report.txt').unlink()
+            (sub / '.tmp.note').unlink()
+            (sub / 'evil-link').unlink()
+            sub.rmdir()
+            bridge.sync_orca_paste(source, mirror, max_size=10, uid=os.getuid())
+            self.assertFalse((mirror / 'orca-paste-123.png').exists())
+            self.assertFalse((mirror / 'orca-paste-dir').exists())
+
+            # Cross-device and unsupported hardlink errors fall back to safe O_NOFOLLOW copy.
+            for err_code in (errno.EXDEV, errno.EOPNOTSUPP):
+                name = f'orca-paste-copy-{err_code}.png'
+                (source / name).write_bytes(b'copied')
+                with mock.patch.object(bridge.os, 'link', side_effect=OSError(err_code, 'no link')):
+                    bridge.sync_orca_paste(source, mirror, max_size=10, uid=os.getuid())
+                copied = mirror / name
+                self.assertEqual(copied.read_bytes(), b'copied')
+                self.assertNotEqual(copied.stat().st_ino, (source / name).stat().st_ino)
+            self.assertFalse(any(p.name.startswith('.tmp.') for p in mirror.iterdir()))
+
+    def test_orca_paste_mirrored_live_by_bridge(self):
+        with tempfile.TemporaryDirectory() as raw:
+            tmp = Path(raw)
+            host_tmp = tmp / 'host-tmp'
+            host_tmp.mkdir()
+            bridge_dir = tmp / 'bridge'
+            bridge_dir.mkdir()
+            (host_tmp / 'orca-paste-pre.png').write_bytes(b'pre')
+            pre_dir = host_tmp / 'orca-paste-pre-dir'
+            pre_dir.mkdir()
+            (pre_dir / 'note.txt').write_text('pre-note')
+            (host_tmp / 'other.tmp').write_text('ignore')
+
+            sock_path = bridge_dir / 'control.sock'
+            env = {**os.environ, 'TMPDIR': str(host_tmp)}
+            server = subprocess.Popen(['python3', str(ROOT / 'host-bridge.py'), '--serve', str(sock_path)], env=env)
+            try:
+                for _ in range(100):
+                    if sock_path.exists():
+                        break
+                    time.sleep(0.01)
+                self.assertTrue(sock_path.exists())
+                mirror = bridge_dir / 'orca-paste'
+                # Pre-existing entries must already be mirrored when control.sock appears.
+                self.assertEqual((mirror / 'orca-paste-pre.png').read_bytes(), b'pre')
+                self.assertEqual((mirror / 'orca-paste-pre-dir' / 'note.txt').read_text(), 'pre-note')
+                self.assertFalse((mirror / 'other.tmp').exists())
+
+                # New entries appear while bridge runs.
+                live_file = host_tmp / 'orca-paste-live.png'
+                live_file.write_bytes(b'live')
+                live_dir = host_tmp / 'orca-paste-live-dir'
+                live_dir.mkdir()
+                (live_dir / 'img.png').write_bytes(b'img')
+                deadline = time.time() + 2.0
+                while time.time() < deadline:
+                    if (mirror / 'orca-paste-live.png').exists() and (mirror / 'orca-paste-live-dir' / 'img.png').exists():
+                        break
+                    time.sleep(0.05)
+                self.assertEqual((mirror / 'orca-paste-live.png').read_bytes(), b'live')
+                self.assertEqual((mirror / 'orca-paste-live-dir' / 'img.png').read_bytes(), b'img')
+
+                # Deleted host entries are removed from mirror.
+                live_file.unlink()
+                (live_dir / 'img.png').unlink()
+                live_dir.rmdir()
+                deadline = time.time() + 2.0
+                while time.time() < deadline:
+                    if not (mirror / 'orca-paste-live.png').exists() and not (mirror / 'orca-paste-live-dir').exists():
+                        break
+                    time.sleep(0.05)
+                self.assertFalse((mirror / 'orca-paste-live.png').exists())
+                self.assertFalse((mirror / 'orca-paste-live-dir').exists())
+            finally:
+                server.terminate()
+                server.wait(timeout=5)
+
+    def test_sync_paste_links_once_and_watch(self):
+        with tempfile.TemporaryDirectory() as raw:
+            tmp = Path(raw)
+            mirror = tmp / 'mirror'
+            target = tmp / 'target'
+            mirror.mkdir()
+            target.mkdir()
+
+            # Mirrored entries: valid file, valid dir, ignored .tmp.* and non-orca-paste-*.
+            (mirror / 'orca-paste-a.png').write_bytes(b'a')
+            (mirror / 'orca-paste-dir').mkdir()
+            (mirror / 'orca-paste-dir' / 'doc.txt').write_text('doc')
+            (mirror / '.tmp.orca-paste-partial').write_bytes(b'part')
+            (mirror / 'unrelated.txt').write_text('nope')
+
+            # Pre-existing real file and unrelated symlink in target must stay untouched.
+            real = target / 'orca-paste-real.png'
+            real.write_bytes(b'real')
+            (mirror / 'orca-paste-real.png').write_bytes(b'mirror-real')
+            other = target / 'orca-paste-other.png'
+            other.symlink_to('/somewhere/else')
+
+            res = subprocess.run(
+                ['python3', str(ROOT / 'host-bridge.py'), '--sync-paste-once', str(mirror), str(target)],
+                capture_output=True, text=True, timeout=5,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(os.readlink(target / 'orca-paste-a.png'), str(mirror / 'orca-paste-a.png'))
+            self.assertEqual(os.readlink(target / 'orca-paste-dir'), str(mirror / 'orca-paste-dir'))
+            self.assertFalse((target / '.tmp.orca-paste-partial').exists())
+            self.assertFalse((target / 'unrelated.txt').exists())
+            self.assertFalse(real.is_symlink())
+            self.assertEqual(real.read_bytes(), b'real')
+            self.assertEqual(os.readlink(other), '/somewhere/else')
+
+            # Removing mirrored entry removes its managed symlink, leaving unrelated entries intact.
+            (mirror / 'orca-paste-a.png').unlink()
+            res = subprocess.run(
+                ['python3', str(ROOT / 'host-bridge.py'), '--sync-paste-once', str(mirror), str(target)],
+                capture_output=True, text=True, timeout=5,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertFalse(os.path.lexists(target / 'orca-paste-a.png'))
+            self.assertTrue(os.path.lexists(target / 'orca-paste-dir'))
+            self.assertEqual(os.readlink(other), '/somewhere/else')
+            self.assertEqual(real.read_bytes(), b'real')
+
+            # Continuous watcher updates symlinks live and exits 0 on SIGTERM.
+            watcher = subprocess.Popen(
+                ['python3', str(ROOT / 'host-bridge.py'), '--sync-paste', str(mirror), str(target)],
+            )
+            try:
+                live = mirror / 'orca-paste-live.png'
+                live.write_bytes(b'live')
+                deadline = time.time() + 2.0
+                while time.time() < deadline:
+                    if os.path.lexists(target / 'orca-paste-live.png'):
+                        break
+                    time.sleep(0.05)
+                self.assertEqual(os.readlink(target / 'orca-paste-live.png'), str(live))
+
+                live.unlink()
+                deadline = time.time() + 2.0
+                while time.time() < deadline:
+                    if not os.path.lexists(target / 'orca-paste-live.png'):
+                        break
+                    time.sleep(0.05)
+                self.assertFalse(os.path.lexists(target / 'orca-paste-live.png'))
+            finally:
+                watcher.terminate()
+                code = watcher.wait(timeout=5)
+            self.assertEqual(code, 0)
+
     def test_session_copy_and_retry(self):
         with tempfile.TemporaryDirectory() as raw:
             tmp = Path(raw)

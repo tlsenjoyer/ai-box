@@ -882,11 +882,14 @@ def launch(name, rest, force_build=False, verbose=False, diagnostics=None, shell
             print(f"Ready: profile {name}, agent {agent}" + (f", expected country {country}" if country else '') + ', gateway ready', flush=True)
         mount_args = ['-v', f'{workspace}:{workspace}'] if mount_workspace else []
         seen_targets = {os.path.normpath(workspace)} if mount_workspace else set()
+        playwright_cache = os.path.normpath(str(Path.home() / '.cache' / 'ms-playwright'))
         for host_path, container_path, mode in mounts:
-            if not os.path.exists(host_path):
-                continue
             target_key = os.path.normpath(container_path)
             if target_key in seen_targets:
+                continue
+            if mode == 'rw' and os.path.normpath(host_path) == playwright_cache and not os.path.lexists(host_path):
+                os.makedirs(host_path, exist_ok=True)
+            if not os.path.exists(host_path):
                 continue
             seen_targets.add(target_key)
             mount_args.extend(['-v', f'{host_path}:{container_path}:{mode}'])

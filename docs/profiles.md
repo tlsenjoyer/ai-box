@@ -45,7 +45,7 @@ proxies:
 | Настройка | Зачем |
 |---|---|
 | `AGENT` | обязательная: агент профиля (`claude` или `agy`) |
-| `MOUNTS` | подключённые каталоги хоста `HOST[:CONTAINER][:ro\|rw]`, по умолчанию `~/dev,~/.ssh:/home/agent/.ssh,~/.orca,~/.codex/sessions:ro` |
+| `MOUNTS` | подключённые каталоги хоста `HOST[:CONTAINER][:ro\|rw]`, по умолчанию `~/dev,~/.ssh:/home/agent/.ssh,~/.orca,~/.codex/sessions:ro,~/.cache/ms-playwright:/home/agent/.cache/ms-playwright` |
 | `SOCKS5_PROXY` | прокси профиля: `socks5://user:pass@host:port` или `socks5://host:port:user:pass` |
 | `EXPECTED_EXIT_COUNTRY`, `TZ`, `BOX_LOCALE` | страна выхода, часовой пояс и язык (нестандартные локали генерируются на старте через `LOCPATH`) |
 | `BOX_HOSTNAME` | hostname; по умолчанию генерируется `desktop-XXXXXXX` и не меняется |

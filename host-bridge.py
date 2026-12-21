@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Private Unix-socket transport for the explicitly allowed host tools."""
 import base64
+import errno
 import json
 import getopt
 import io
@@ -11,9 +12,11 @@ import re
 import shutil
 import signal
 import socket
+import stat
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -115,6 +118,9 @@ class Refused(ValueError):
 BRIDGE_DIR = None
 CONTAINER_BRIDGE_DIR = PurePosixPath('/run/ai-box-host')
 MAX_COPY = 300 * 1024 * 1024
+PASTE_PREFIX = 'orca-paste-'
+PASTE_DIR_NAME = 'orca-paste'
+PASTE_POLL_INTERVAL = 0.2
 FILE_FLAG = re.compile(r'(?:^|-)(?:file|files|path|dir|attach|download)$')  # Drive's --folder is not a path
 # A JSON string literal, a Windows drive or WSL UNC path, or an absolute POSIX path.
 OUTPUT_PATH = re.compile(r'"(?:[^"\\\n]|\\.)*"'
@@ -544,8 +550,248 @@ def handle(conn):
         conn.close()
 
 
-def serve(path):
+def _remove_entry(path):
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return
+    if stat.S_ISDIR(st.st_mode):
+        shutil.rmtree(path, ignore_errors=True)
+    else:
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            pass
+
+
+def _is_safe_regular(st, uid, max_size):
+    return stat.S_ISREG(st.st_mode) and st.st_uid == uid and st.st_size <= max_size
+
+
+def _materialize_paste_file(src_dir_fd, src_name, dst_path, max_size, uid):
+    """Mirror one regular host file into mirror dir by hardlink, falling back to O_NOFOLLOW copy."""
+    try:
+        src_st = os.lstat(src_name, dir_fd=src_dir_fd)
+    except OSError:
+        return False
+    if not _is_safe_regular(src_st, uid, max_size):
+        return False
+    try:
+        dst_st = os.lstat(dst_path)
+    except FileNotFoundError:
+        dst_st = None
+    except OSError:
+        return False
+    if dst_st is not None and stat.S_ISREG(dst_st.st_mode):
+        if (dst_st.st_dev, dst_st.st_ino) == (src_st.st_dev, src_st.st_ino):
+            return True
+        if dst_st.st_size == src_st.st_size and dst_st.st_mtime_ns == src_st.st_mtime_ns:
+            return True
+
+    tmp_dst = dst_path.parent / f'.tmp.{dst_path.name}.{os.getpid()}'
+    _remove_entry(tmp_dst)
+    try:
+        try:
+            link_kwargs = {'src_dir_fd': src_dir_fd} if os.link in os.supports_dir_fd else {}
+            if os.link in os.supports_follow_symlinks:
+                link_kwargs['follow_symlinks'] = False
+            os.link(src_name, tmp_dst, **link_kwargs)
+            tmp_st = os.lstat(tmp_dst)
+            if not _is_safe_regular(tmp_st, uid, max_size):
+                return False
+        except OSError as error:
+            if error.errno not in (errno.EXDEV, errno.EPERM, errno.EMLINK, errno.EACCES, errno.EOPNOTSUPP, errno.ENOSYS):
+                return False
+            src_fd = None
+            dst_fd = None
+            try:
+                src_fd = os.open(src_name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=src_dir_fd)
+                fd_st = os.fstat(src_fd)
+                if not _is_safe_regular(fd_st, uid, max_size):
+                    return False
+                dst_fd = os.open(tmp_dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+                total = 0
+                while True:
+                    chunk = os.read(src_fd, 65536)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > max_size:
+                        return False
+                    view = memoryview(chunk)
+                    while view:
+                        view = view[os.write(dst_fd, view):]
+                if os.utime in os.supports_fd:
+                    os.utime(dst_fd, ns=(fd_st.st_atime_ns, fd_st.st_mtime_ns))
+            except OSError:
+                return False
+            finally:
+                if src_fd is not None:
+                    os.close(src_fd)
+                if dst_fd is not None:
+                    os.close(dst_fd)
+            if os.utime not in os.supports_fd:
+                os.utime(tmp_dst, ns=(fd_st.st_atime_ns, fd_st.st_mtime_ns))
+
+        if dst_st is not None and stat.S_ISDIR(dst_st.st_mode):
+            shutil.rmtree(dst_path, ignore_errors=True)
+        os.replace(tmp_dst, dst_path)
+        return True
+    except OSError:
+        return False
+    finally:
+        _remove_entry(tmp_dst)
+
+
+def _prune_entries(directory, keep):
+    try:
+        entries = list(os.scandir(directory))
+    except OSError:
+        return
+    for entry in entries:
+        if entry.name not in keep:
+            _remove_entry(directory / entry.name)
+
+
+def sync_orca_paste(source_dir, mirror_dir, max_size=MAX_COPY, uid=None):
+    """Mirror safe orca-paste-* files and 1-level dirs from source_dir into mirror_dir."""
+    source_dir = Path(source_dir)
+    mirror_dir = Path(mirror_dir)
+    uid = os.getuid() if uid is None else uid
+    mirror_dir.mkdir(parents=True, exist_ok=True)
+    valid = set()
+    try:
+        source_fd = os.open(source_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return
+    try:
+        try:
+            names = [entry.name for entry in os.scandir(source_fd) if entry.name.startswith(PASTE_PREFIX)]
+        except OSError:
+            return
+        for name in names:
+            dst = mirror_dir / name
+            try:
+                st = os.lstat(name, dir_fd=source_fd)
+            except OSError:
+                continue
+            if stat.S_ISREG(st.st_mode):
+                if _materialize_paste_file(source_fd, name, dst, max_size, uid):
+                    valid.add(name)
+            elif stat.S_ISDIR(st.st_mode) and st.st_uid == uid:
+                try:
+                    sub_fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=source_fd)
+                except OSError:
+                    continue
+                try:
+                    sub_st = os.fstat(sub_fd)
+                    if not stat.S_ISDIR(sub_st.st_mode) or sub_st.st_uid != uid:
+                        continue
+                    try:
+                        dst_st = os.lstat(dst)
+                    except FileNotFoundError:
+                        dst_st = None
+                    except OSError:
+                        continue
+                    if dst_st is not None and not stat.S_ISDIR(dst_st.st_mode):
+                        _remove_entry(dst)
+                    try:
+                        dst.mkdir(exist_ok=True)
+                        child_names = [child.name for child in os.scandir(sub_fd)]
+                    except OSError:
+                        continue
+                    child_valid = set()
+                    for child_name in child_names:
+                        if _materialize_paste_file(sub_fd, child_name, dst / child_name, max_size, uid):
+                            child_valid.add(child_name)
+                finally:
+                    os.close(sub_fd)
+                if not child_valid:
+                    _remove_entry(dst)
+                    continue
+                _prune_entries(dst, child_valid)
+                valid.add(name)
+    finally:
+        os.close(source_fd)
+    _prune_entries(mirror_dir, valid)
+
+
+def watch_orca_paste(source_dir, mirror_dir, stop_event, interval=PASTE_POLL_INTERVAL):
+    """Continuously mirror host orca-paste-* entries until stop_event is set."""
+    while not stop_event.wait(interval):
+        try:
+            sync_orca_paste(source_dir, mirror_dir)
+        except OSError:
+            pass
+
+
+def sync_paste_links(mirror_dir, target_dir):
+    """Maintain target_dir/orca-paste-* symlinks pointing into mirror_dir."""
+    mirror_dir = Path(os.path.normpath(mirror_dir))
+    target_dir = Path(os.path.normpath(target_dir))
+    mirror_prefix = str(mirror_dir) + os.sep
+    present = set()
+    try:
+        mirror_entries = list(os.scandir(mirror_dir))
+    except OSError:
+        mirror_entries = []
+    for entry in mirror_entries:
+        if not entry.name.startswith(PASTE_PREFIX):
+            continue
+        present.add(entry.name)
+        src = str(mirror_dir / entry.name)
+        dst = target_dir / entry.name
+        try:
+            if not os.path.lexists(dst):
+                os.symlink(src, dst)
+            elif os.path.islink(dst):
+                current = os.readlink(dst)
+                if current.startswith(mirror_prefix) and current != src:
+                    tmp_link = target_dir / f'.tmp.paste.{os.getpid()}.{uuid.uuid4().hex[:8]}'
+                    try:
+                        os.symlink(src, tmp_link)
+                        os.replace(tmp_link, dst)
+                    finally:
+                        try:
+                            tmp_link.unlink()
+                        except FileNotFoundError:
+                            pass
+        except OSError:
+            pass
+    try:
+        target_entries = list(os.scandir(target_dir))
+    except OSError:
+        return
+    for entry in target_entries:
+        if not entry.name.startswith(PASTE_PREFIX) or entry.name in present:
+            continue
+        dst = target_dir / entry.name
+        try:
+            if os.path.islink(dst) and os.readlink(dst).startswith(mirror_prefix):
+                dst.unlink()
+        except OSError:
+            pass
+
+
+def watch_paste_links(mirror_dir, target_dir, interval=PASTE_POLL_INTERVAL):
+    """Continuously sync container /tmp/orca-paste-* symlinks until signalled."""
+    stop_event = threading.Event()
+
     def stop(*_):
+        stop_event.set()
+
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+    sync_paste_links(mirror_dir, target_dir)
+    while not stop_event.wait(interval):
+        sync_paste_links(mirror_dir, target_dir)
+
+
+def serve(path):
+    stop_event = threading.Event()
+
+    def stop(*_):
+        stop_event.set()
         for child in list(CHILDREN):
             try:
                 child.terminate()
@@ -557,6 +803,10 @@ def serve(path):
     global BRIDGE_DIR
     BRIDGE_DIR = Path(path).parent
     os.umask(0o077)
+    paste_source = Path(tempfile.gettempdir())
+    paste_mirror = BRIDGE_DIR / PASTE_DIR_NAME
+    sync_orca_paste(paste_source, paste_mirror)
+    threading.Thread(target=watch_orca_paste, args=(paste_source, paste_mirror, stop_event), daemon=True).start()
     if not on_wsl() and os.environ.get('WAYLAND_DISPLAY') and shutil.which('wl-copy') and shutil.which('wl-paste'):
         (BRIDGE_DIR / 'wayland-clipboard').touch()
     if on_wsl() and windows_powershell():
@@ -659,6 +909,13 @@ def request_tool(path, tool, args, stdout=None, send_stdin=True):
 if __name__ == '__main__':
     if sys.argv[1:2] == ['--serve']:
         serve(sys.argv[2])
+    elif sys.argv[1:2] in (['--sync-paste-once'], ['--sync-paste']):
+        mirror_arg = sys.argv[2] if len(sys.argv) > 2 else str(CONTAINER_BRIDGE_DIR / PASTE_DIR_NAME)
+        target_arg = sys.argv[3] if len(sys.argv) > 3 else '/tmp'
+        if sys.argv[1] == '--sync-paste-once':
+            sync_paste_links(mirror_arg, target_arg)
+        else:
+            watch_paste_links(mirror_arg, target_arg)
     else:
         tool = {'host-connect': 'connect', 'host-mcp': 'mcp'}.get(Path(sys.argv[0]).name, Path(sys.argv[0]).name)
         raise SystemExit(client('/run/ai-box-host/control.sock', tool, sys.argv[1:]))
