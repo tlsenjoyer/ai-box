@@ -4,8 +4,11 @@ import json
 import os
 import shutil
 from pathlib import Path
+import signal
+import socket
 import subprocess
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 import yaml
@@ -16,7 +19,42 @@ module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
 
 
+def run_entrypoint(*command, env, check=True):
+    """Run agent-entrypoint.sh, then kill its background helpers: only the container's end would stop them."""
+    process = subprocess.Popen([str(ROOT / 'agent-entrypoint.sh'), *command], env=env, text=True,
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+    try:
+        stdout, stderr = process.communicate(timeout=60)
+    finally:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    result = subprocess.CompletedProcess(process.args, process.returncode, stdout, stderr)
+    if check and result.returncode:
+        raise AssertionError(f'agent-entrypoint.sh exited with {result.returncode}: {stderr}')
+    return result
+
+
 class Checks(unittest.TestCase):
+    def test_entrypoint_runs_leave_no_background_helpers(self):
+        with socket.socket() as probe:
+            probe.bind(('127.0.0.1', 0))
+            port = probe.getsockname()[1]
+        # A host MCP port starts a helper loop on any machine, not only inside ai-box.
+        result = run_entrypoint('sh', '-c', 'echo $$; ps -o pid= --ppid $$ | wc -l',
+                                env={**os.environ, 'HOST_MCP_PORTS': f'x={port}'})
+        group, children = map(int, result.stdout.split())
+        self.assertGreater(children, 1)  # more than ps itself
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            try:
+                os.killpg(group, 0)
+            except ProcessLookupError:
+                return
+            time.sleep(0.05)
+        self.fail('entrypoint helpers are still running')
+
     def test_credentials(self):
         env = dict(SOCKS5_HOST='203.0.113.1', SOCKS5_PORT='1080',
                    SOCKS5_USER='user:@ /', SOCKS5_PASS='p$\n:@')
@@ -146,7 +184,7 @@ class Checks(unittest.TestCase):
     def test_environment_scrub(self):
         env = {**os.environ, 'HTTP_PROXY': 'secret', 'https_proxy': 'secret',
                'ALL_PROXY': 'secret', 'ANTHROPIC_BASE_URL': 'secret'}
-        result = subprocess.check_output([str(ROOT / 'agent-entrypoint.sh'), 'env'], env=env, text=True)
+        result = run_entrypoint('env', env=env).stdout
         self.assertFalse(any(line.split('=')[0].lower().endswith('_proxy') or
                              line.lower().startswith('anthropic_base_url=') for line in result.splitlines()))
 
@@ -157,8 +195,7 @@ class Checks(unittest.TestCase):
             home.mkdir()
 
             def start():
-                subprocess.run([str(ROOT / 'agent-entrypoint.sh'), 'true'], check=True,
-                               env={**os.environ, 'HOME': str(home), 'AI_BOX_SKILLS_DIR': str(skills)})
+                run_entrypoint('true', env={**os.environ, 'HOME': str(home), 'AI_BOX_SKILLS_DIR': str(skills)})
 
             start()
             self.assertEqual(list(home.glob('.*/skills')), [])
@@ -184,19 +221,16 @@ class Checks(unittest.TestCase):
     def test_custom_locale_on_demand_via_locpath(self):
         with tempfile.TemporaryDirectory() as raw:
             env = {**os.environ, 'HOME': raw, 'LANG': 'nl_NL.UTF-8', 'LC_ALL': 'nl_NL.UTF-8'}
-            output = subprocess.check_output(
-                [str(ROOT / 'agent-entrypoint.sh'), 'bash', '-c',
-                 'python3 -c "import locale; locale.setlocale(locale.LC_ALL, \\"\\"); '
-                 'print(locale.getlocale())" && locale charmap'],
-                env=env, text=True,
-            )
+            output = run_entrypoint(
+                'bash', '-c',
+                'python3 -c "import locale; locale.setlocale(locale.LC_ALL, \\"\\"); '
+                'print(locale.getlocale())" && locale charmap', env=env).stdout
             lines = output.strip().splitlines()
             self.assertEqual(lines[-1], 'UTF-8')
             self.assertIn('nl_NL', lines[0])
             for bad_loc in ('bad/locale', '..'):
-                bad = subprocess.run([str(ROOT / 'agent-entrypoint.sh'), 'true'],
-                                     env={**os.environ, 'HOME': raw, 'LANG': bad_loc, 'LC_ALL': bad_loc},
-                                     capture_output=True, text=True)
+                bad = run_entrypoint('true', check=False,
+                                     env={**os.environ, 'HOME': raw, 'LANG': bad_loc, 'LC_ALL': bad_loc})
                 self.assertNotEqual(bad.returncode, 0, bad_loc)
 
 
