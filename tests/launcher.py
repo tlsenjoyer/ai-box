@@ -54,6 +54,9 @@ if 'run' in argv and 'vpn-gateway' in argv:
 if 'run' in argv:
     print(os.environ.get('FAKE_AGENT_OUTPUT', ''))
     time.sleep(float(os.environ.get('FAKE_RUN_DELAY', '0')))
+if argv[:1] == ['rm'] and os.environ.get('FAKE_RM_ERROR'):
+    print(os.environ['FAKE_RM_ERROR'], file=sys.stderr)
+    sys.exit(1)
 if 'build' in argv and os.environ.get('FAKE_BUILD_STREAM_GATE'):
     print('build step private-password started', flush=True)
     deadline = time.time() + 10
@@ -205,6 +208,102 @@ elif sys.argv[1:2] == ['rename-window'] and sys.argv[-1] == os.environ.get('FAKE
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('not found', result.stderr)
         self.assertEqual(calls, [])
+
+    # --- the session's container ----------------------------------------------
+    def session_files(self):
+        return sorted(path.name for path in (self.state / 'ai-box' / 'sessions').glob('*'))
+
+    def recorded_calls(self):
+        return [json.loads(line)['argv'] for line in self.calls.read_text().splitlines()] if self.calls.exists() else []
+
+    def removals(self, calls):
+        """Containers named by each `docker stop` and `docker rm`."""
+        argvs = [c['argv'] if isinstance(c, dict) else c for c in calls]
+        return ([a[3:] for a in argvs if a[:3] == ['stop', '-t', '5']], [a[2:] for a in argvs if a[:2] == ['rm', '-f']])
+
+    def wait_for_container(self, terminal=None):
+        """Wait until the session runs its container and return the container's name."""
+        deadline = time.time() + 20
+        while time.time() < deadline:
+            for argv in self.recorded_calls():
+                if 'run' in argv:
+                    return argv[argv.index('--name') + 1]
+            if terminal is None:
+                time.sleep(0.05)
+            elif select.select([terminal], [], [], 0.05)[0]:
+                os.read(terminal, 65536)
+        self.fail('the session did not start')
+
+    def start_session(self, **extra):
+        """Start a long session on its own terminal; returns (pid, terminal, container name) once it runs."""
+        self.calls.unlink(missing_ok=True)
+        pid, fd = pty.fork()
+        if pid == 0:
+            os.chdir(self.cwd)
+            os.execve(str(self.link), [str(self.link), 'work'], self.env(FAKE_RUN_DELAY='30', **extra))
+        return pid, fd, self.wait_for_container(fd)
+
+    def test_container_is_named_and_removed_after_a_normal_exit(self):
+        self.profile('work', COMPOSE_PROJECT='custom-proj')
+        names = set()
+        for error in ('', 'Error response from daemon: No such container: x'):
+            result, calls = self.run_box('work', FAKE_RM_ERROR=error)
+            self.assertEqual(result.returncode, 37, result.stderr)
+            argv = self.final_run(calls)['argv']
+            name = argv[argv.index('--name') + 1]
+            self.assertRegex(name, r'^custom-proj-agent-run-[0-9a-f]{12}$')
+            self.assertEqual(self.removals(calls), ([[name]], [[name]]))
+            self.assertEqual(self.session_files(), [])
+            names.add(name)
+        self.assertEqual(len(names), 2)
+
+    def test_closed_terminal_or_sigterm_removes_container_and_bridge(self):
+        self.profile('work')
+        for how in ('close', 'term'):
+            with self.subTest(how=how):
+                temp = self.tmp / f'temp-{how}'
+                temp.mkdir()
+                pid, fd, name = self.start_session(TMPDIR=str(temp))
+                self.assertEqual(self.session_files(), [f'{name}.lock'])
+                self.assertEqual(len(list(temp.glob('ai-box-host.*'))), 1)
+                if how == 'term':
+                    os.kill(pid, signal.SIGTERM)
+                os.close(fd)
+                deadline = time.time() + 10
+                while time.time() < deadline and os.waitpid(pid, os.WNOHANG) == (0, 0):
+                    time.sleep(0.05)
+                self.assertLess(time.time(), deadline, 'ai-box did not exit')
+                self.assertEqual(self.removals(self.recorded_calls()), ([[name]], [[name]]))
+                self.assertEqual(self.session_files(), [])
+                self.assertEqual(list(temp.glob('ai-box-host.*')), [])
+
+    def test_launch_removes_only_containers_of_dead_sessions(self):
+        self.profile('work')
+        # No terminal of its own: killing a terminal's session leader would hang up the Docker client too.
+        session = subprocess.Popen([str(self.link), 'work'], cwd=self.cwd, env=self.env(FAKE_RUN_DELAY='60'),
+                                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                   start_new_session=True)
+        try:
+            name = self.wait_for_container()
+            _, calls = self.run_box('work')
+            self.assertNotIn([name], self.removals(calls)[1])
+            session.kill()
+            session.wait()
+            # The Docker client outlived ai-box, so someone may still be using this session.
+            _, calls = self.run_box('work')
+            self.assertNotIn([name], self.removals(calls)[1])
+        finally:
+            os.killpg(session.pid, signal.SIGKILL)
+            session.wait()
+        time.sleep(0.2)
+        # A failed removal is retried by the next launch.
+        _, calls = self.run_box('work', FAKE_RM_ERROR='Cannot connect to the Docker daemon')
+        self.assertIn([name], self.removals(calls)[1])
+        self.assertIn(f'{name}.lock', self.session_files())
+        result, calls = self.run_box('work')
+        self.assertTrue(any(name in names for names in self.removals(calls)[0]))
+        self.assertIn('abandoned container', result.stderr)
+        self.assertEqual(self.session_files(), [])
 
     # --- creating profiles -------------------------------------------------
     def test_new_profile_from_template(self):

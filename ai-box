@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """ai-box: start one profile (one account of one agent) in its isolated environment."""
 import contextlib
+import fcntl
 import json
 import hashlib
 import importlib.util
@@ -425,6 +426,70 @@ def host_mcp_ports():
     return {name: target for name, (kind, target) in bridge.host_mcp_servers().items() if kind == 'port'}
 
 
+@contextlib.contextmanager
+def signals_ignored():
+    """Let cleanup finish: closing a terminal can deliver SIGHUP more than once."""
+    signals = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+    old = [signal.signal(signum, signal.SIG_IGN) for signum in signals]
+    try:
+        yield
+    finally:
+        for signum, handler in zip(signals, old):
+            signal.signal(signum, handler)
+
+
+# `docker compose run --rm` removes a container only once it stops, and a killed client never stops it. So each
+# session holds a lock on a file named after its container. The kernel frees the lock however the session dies,
+# and a file nobody holds names a container to remove.
+def sessions_dir():
+    return profiles.state_dir() / 'sessions'
+
+
+def lock_session(project):
+    """Name this session's container. Returns (name, lock file); the lock lasts while the file is open."""
+    directory = sessions_dir()
+    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    name = f'{project}-agent-run-{secrets.token_hex(6)}'
+    pending = directory / f'{name}.new'
+    lock = open(pending, 'w')
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    pending.rename(directory / f'{name}.lock')  # visible to other launches only once locked
+    return name, lock
+
+
+def remove_session_containers(names):
+    """Stop and remove these containers, then forget them; after a Docker failure the next launch retries."""
+    if not names:
+        return
+    quiet = {'stdin': subprocess.DEVNULL, 'capture_output': True, 'text': True, 'timeout': 30}
+    try:
+        subprocess.run(['docker', 'stop', '-t', '5', *names], **quiet)  # lets the agent save its state
+        result = subprocess.run(['docker', 'rm', '-f', *names], **quiet)
+    except (OSError, subprocess.SubprocessError):
+        return
+    gone = ('No such container', 'is already in progress')
+    if result.returncode and not all(any(text in line for text in gone) for line in result.stderr.splitlines()):
+        return
+    for name in names:
+        (sessions_dir() / f'{name}.lock').unlink(missing_ok=True)
+
+
+def remove_abandoned_containers(progress):
+    """Remove containers whose session died without cleaning up, e.g. from kill -9."""
+    with contextlib.ExitStack() as locks:
+        abandoned = []
+        for path in sorted(sessions_dir().glob('*.lock')):
+            try:
+                lock = locks.enter_context(open(path))
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                continue  # still in use, or another launch is removing it
+            abandoned.append(path.stem)
+        if abandoned:
+            progress(f'Removing {len(abandoned)} abandoned container(s)')
+            remove_session_containers(abandoned)
+
+
 def start_port_forwarder(name, gateway_id, skip=()):
     """Forward ports the profile starts listening on to the host loopback for the length of the session."""
     return subprocess.Popen(
@@ -776,7 +841,7 @@ def launch(name, rest, force_build=False, verbose=False, diagnostics=None, shell
     timezone_file.write_text(env['TZ'] + '\n')
     os.chmod(timezone_file, 0o644)
     env.setdefault('AI_BOX_ORCA', '')
-    bridge = forwarder = None
+    bridge = forwarder = container = container_lock = None
     tty = sys.stderr.isatty() and sys.stdout.isatty()
     stage = ''
 
@@ -834,6 +899,9 @@ def launch(name, rest, force_build=False, verbose=False, diagnostics=None, shell
         return result
 
     def cleanup():
+        if container:
+            remove_session_containers([container])
+            container_lock.close()
         for process in (forwarder, bridge):
             if process:
                 process.terminate()
@@ -881,6 +949,7 @@ def launch(name, rest, force_build=False, verbose=False, diagnostics=None, shell
         if diagnostics is not None:
             return run(['run', '--rm', '--no-deps', '-T', '-e', 'AI_BOX_CHECK=1', 'vpn-gateway'],
                        capture_output=True)
+        remove_abandoned_containers(progress)
         progress('Starting gateway')
         run(['up', '-d', '--wait', 'vpn-gateway'], check=True)
         gateway_id = run(['ps', '-q', 'vpn-gateway'], stdout=subprocess.PIPE, text=True, check=True).stdout.split()[0]
@@ -908,11 +977,14 @@ def launch(name, rest, force_build=False, verbose=False, diagnostics=None, shell
         agent_socket_args = ssh_agent_args(os.environ, [m for m in mounts if os.path.exists(m[0])])
         run_flags = terminal_args(os.environ) if interactive else ['-T']
         command = ['bash', *rest] if shell else [AGENT_COMMAND[agent], *rest]
+        container, container_lock = lock_session(project)
         old = signal.signal(signal.SIGINT, signal.SIG_IGN)  # the agent owns Ctrl+C
         try:
             title = f'{name} (sh)' if shell else name
             with tmux_window_title(title, enabled=interactive and diagnostics is None):
-                return run(['run', '--rm', '--no-deps', *run_flags, *mount_args, *skill_args, *clipboard_args, *agent_socket_args, *import_args, 'agent', *command]).returncode
+                # The client shares the lock: if only this process is killed, the session is still in use.
+                return run(['run', '--rm', '--no-deps', '--name', container, *run_flags, *mount_args, *skill_args, *clipboard_args, *agent_socket_args, *import_args, 'agent', *command],
+                           pass_fds=(container_lock.fileno(),)).returncode
         finally:
             signal.signal(signal.SIGINT, old)
     except subprocess.CalledProcessError as error:
@@ -924,15 +996,22 @@ def launch(name, rest, force_build=False, verbose=False, diagnostics=None, shell
             print(f'Try ai-box --check {name}', file=sys.stderr)
         return error.returncode or 1
     finally:
-        if tty:
-            sys.stderr.write('\n')
-        cleanup()
+        with signals_ignored():
+            if tty:
+                with contextlib.suppress(OSError):  # the terminal may be gone
+                    sys.stderr.write('\n')
+            cleanup()
 
 
 def main(argv):
     # Closing the terminal or terminating us must still restore it and remove temporary files.
+    def terminate(*_):
+        for signum in (signal.SIGTERM, signal.SIGHUP):
+            signal.signal(signum, signal.SIG_IGN)  # a repeat must not interrupt the cleanup
+        sys.exit(143)
+
     for signum in (signal.SIGTERM, signal.SIGHUP):
-        signal.signal(signum, lambda *_: sys.exit(143))
+        signal.signal(signum, terminate)
     args = argv[1:]
     if not args:
         return choose()
