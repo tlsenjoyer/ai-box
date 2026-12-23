@@ -47,7 +47,7 @@ class Integrations(unittest.TestCase):
                 *) echo "$*" >> actions; echo ok;;
             esac''',
             'grim': 'echo grim >> captures; printf PNG > "$5"',
-            'wtype': 'if test "$1" = -; then cat >> actions; else echo "wtype $*" >> actions; fi',
+            'wtype': 'if test "$3" = -; then cat >> actions; else echo "wtype $*" >> actions; fi',
         }.items():
             (tmp / name).write_text(f'#!/bin/sh\ncd {tmp}\n{script}\n')
             (tmp / name).chmod(0o755)
@@ -146,6 +146,24 @@ class Integrations(unittest.TestCase):
             refused = run('orca', 'computer', 'press-key', *target, '--key', 'Return', '--json')
             self.assertIn('not focused', json.loads(refused.stdout)['error']['message'])
             self.assertEqual(actions.read_bytes(), before)
+
+    def test_hyprland_typing_avoids_control_key_codes(self):
+        with tempfile.TemporaryDirectory() as raw:
+            tmp = Path(raw)
+            run, window, computer = self.hyprland_bridge(tmp)
+            text = 'Привет, как дела? <title>"Да"</title>\nabcdefghijklmnopqrstuvwxyz'
+            (tmp / 'wtype').write_text(f'#!/bin/sh\ncd {tmp}\necho "$*" >> runs\ncat > "chunk$(wc -l < runs)"\n')
+            computer('type-text', '--app', 'Demo', '--text', text, '--no-screenshot')
+            runs = (tmp / 'runs').read_text().splitlines()
+            self.assertEqual(set(runs), {'-p F24 -'})
+            chunks = [(tmp / f'chunk{n}').read_text() for n in range(1, len(runs) + 1)]
+            self.assertEqual(''.join(chunks), text)
+            self.assertLessEqual(max(len(set(chunk)) for chunk in chunks), 12)
+            # Another window takes the focus while the first part is typed.
+            (tmp / 'wtype').write_text(f'#!/bin/sh\ncd {tmp}\necho late >> late\ncat > /dev/null\necho "{{}}" > active\n')
+            stopped = run('orca', 'computer', 'type-text', '--app', 'Demo', '--text', text, '--json')
+            self.assertIn('Focus changed after', json.loads(stopped.stdout)['error']['message'])
+            self.assertEqual((tmp / 'late').read_text(), 'late\n')
 
     def test_hyprland_scroll(self):
         with tempfile.TemporaryDirectory() as raw:

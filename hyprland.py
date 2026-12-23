@@ -99,6 +99,24 @@ def key_command(opts):
             *(arg for name in held for arg in ('-m', name))]
 
 
+def typing_chunks(text):
+    """Split text so that wtype gives no character the key code of a control key.
+
+    wtype numbers the distinct characters of one run from key code 1 up: 1 is Escape, 14 Backspace, 15 Tab,
+    28 Enter, 29 Ctrl. Chromium falls back to these codes for characters such as Cyrillic letters or '>'.
+    Codes 2-13 are the digit row, so a run takes 12 characters after a placeholder for code 1.
+    """
+    chunk, used = '', set()
+    for char in text:
+        if char not in used and len(used) == 12:
+            yield chunk
+            chunk, used = '', set()
+        chunk += char
+        used.add(char)
+    if chunk:
+        yield chunk
+
+
 def wheel(axis, notches):
     """Scroll at the pointer through wlr-virtual-pointer: neither wtype nor a dispatcher can."""
     def send(target, opcode, body=b''):
@@ -157,8 +175,8 @@ def perform(client, opts):
                 and current['visible'] and not current['hidden'] and current.get('acceptsInput', True))
 
     if opts.command == 'type-text':
-        text = sys.stdin.buffer.read() if opts.text_stdin else opts.text.encode()
-        if b'\0' in text:
+        text = (sys.stdin.buffer.read() if opts.text_stdin else opts.text.encode()).decode()
+        if '\0' in text:
             raise ValueError('Text contains NUL')
     elif opts.command in ('press-key', 'hotkey'):
         keys = key_command(opts)
@@ -172,7 +190,13 @@ def perform(client, opts):
     if not focused():
         raise ValueError('Target not focused or geometry changed. Check the window before using --restore-window')
     if opts.command == 'type-text':
-        subprocess.run(['wtype', '-'], input=text, check=True, timeout=30)
+        typed = 0
+        for chunk in typing_chunks(text):
+            if typed and not focused():
+                raise ValueError(f'Focus changed after {typed} of {len(text)} characters. Check the window before typing the rest')
+            # Releasing a key that is not pressed only takes up code 1.
+            subprocess.run(['wtype', '-p', 'F24', '-'], input=chunk.encode(), check=True, timeout=30)
+            typed += len(chunk)
     elif opts.command in ('press-key', 'hotkey'):
         subprocess.run(keys, check=True, timeout=10)
     elif opts.command in ('click', 'scroll'):
