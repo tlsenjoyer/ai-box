@@ -71,7 +71,7 @@ RUN test "$HOST_UID" -gt 0 && test "$HOST_UID" -ne 65532 && test "$HOST_GID" -gt
     && chown -R "$HOST_UID:$HOST_GID" /opt/claude /opt/mise /home/agent /workspace
 ENV MISE_DATA_DIR=/opt/mise HOME=/home/agent PATH=/opt/claude/.local/bin:/home/agent/.local/bin:/opt/mise/shims:/usr/local/go/bin:$PATH LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 BROWSER=/usr/bin/true
 USER agent
-ARG CLAUDE_VERSION=2.1.337
+ARG CLAUDE_VERSION=2.1.357
 RUN export HOME=/opt/claude PATH=/opt/claude/.local/bin:$PATH \
     && curl -fsSL https://github.com/0Chencc/clawgod/releases/latest/download/install.sh -o /tmp/install-clawgod \
     && bash /tmp/install-clawgod --version "${CLAUDE_VERSION}" \

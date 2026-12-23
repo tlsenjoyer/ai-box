@@ -27,7 +27,7 @@ if dpkg-query -W -f='${Status}\n' locales-all 2>/dev/null | grep -q 'install ok 
 fi
 docker compose version
 version=$(claude --version)
-[[ "$version" == *2.1.337* ]]
+[[ "$version" == *2.1.357* ]]
 test -f /opt/claude/.clawgod/cli.cjs
 test -x /opt/claude/.local/bin/claude.orig
 test "$(locale charmap)" = UTF-8
