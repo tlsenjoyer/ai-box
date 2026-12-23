@@ -35,26 +35,31 @@ class Integrations(unittest.TestCase):
                 fi
                 echo '{"ok":false,"error":{"code":"window_not_found"}}'; exit 1;;
                 list-apps) echo '{"ok":true,"result":{"apps":[{"name":"Native","pid":77}]}}';;
-                click|type-text) echo native >> actions; echo native;;
+                click|type-text|press-key|hotkey|scroll) echo native >> actions; echo native;;
                 *) echo '{"id":"test","ok":false,"error":{"code":"app_not_found"}}'; exit 1;;
             esac''',
             'hyprctl': '''case "$2" in
                 clients) cat clients;;
                 monitors) cat monitors;;
                 activewindow) cat active;;
+                binds) cat binds;;
                 cursorpos) echo '{"x":15,"y":26}';;
                 *) echo "$*" >> actions; echo ok;;
             esac''',
             'grim': 'echo grim >> captures; printf PNG > "$5"',
-            'wtype': 'cat >> actions',
+            'wtype': 'if test "$1" = -; then cat >> actions; else echo "wtype $*" >> actions; fi',
         }.items():
             (tmp / name).write_text(f'#!/bin/sh\ncd {tmp}\n{script}\n')
             (tmp / name).chmod(0o755)
         (tmp / 'clients').write_text(json.dumps([window]))
         (tmp / 'active').write_text(json.dumps(window))
+        (tmp / 'binds').write_text(json.dumps([
+            dict(modmask=8, key='W', non_consuming=False, description='Close window'),
+            dict(modmask=8, key='SLASH', non_consuming=False, description=''),
+            dict(modmask=0, key='Escape', non_consuming=True, description='Cancel')]))
         (tmp / 'monitors').write_text(json.dumps([dict(activeWorkspace=dict(id=1, name='1'),
                                                        specialWorkspace=dict(id=0, name=''))]))
-        run = self.bridge(tmp, HYPRLAND_INSTANCE_SIGNATURE='test', WAYLAND_DISPLAY='test',
+        run = self.bridge(tmp, HYPRLAND_INSTANCE_SIGNATURE='test', WAYLAND_DISPLAY=str(tmp / 'wayland'),
                           AI_BOX_ORCA=str(tmp / 'orca-ide'), ORCA_ENVIRONMENT='', ORCA_PAIRING_CODE='')
 
         def computer(*args):
@@ -108,6 +113,80 @@ class Integrations(unittest.TestCase):
             self.assertEqual(actions.read_bytes(), before)
             for args in (['click', '--app', 'Demo', '--element-index', '1'], [*click, '--environment', 'remote']):
                 self.assertEqual(run('orca', 'computer', *args).stdout, b'native\n')
+
+    def test_hyprland_keys(self):
+        with tempfile.TemporaryDirectory() as raw:
+            tmp = Path(raw)
+            run, window, computer = self.hyprland_bridge(tmp)
+            actions = tmp / 'actions'
+            target = ('--app', 'Demo', '--window-id', 'hypr-12', '--no-screenshot')
+            for command, key, sent in (('press-key', 'Return', '-k Return'), ('press-key', 'PageDown', '-k Page_Down'),
+                                       ('press-key', 'Escape', '-k Escape'), ('press-key', '/', '-k U002F'),
+                                       ('hotkey', 'CmdOrCtrl+A', '-M ctrl -k U0061 -m ctrl'),
+                                       ('hotkey', 'Ctrl+Shift+/', '-M shift -M ctrl -k U003F -m shift -m ctrl')):
+                actions.unlink(missing_ok=True)
+                self.assertEqual(computer(command, *target, '--key', key)['action']['actionName'], command)
+                self.assertEqual(actions.read_text(), f'wtype {sent}\n')
+            actions.unlink()
+            for command, key, reason in (('hotkey', 'Alt+W', 'Close window'), ('hotkey', 'Alt+/', 'keybinding'),
+                                         ('hotkey', 'Ctrl+Q', 'system shortcut'), ('hotkey', 'A', 'modifiers'),
+                                         ('press-key', 'Ctrl+A', 'single key'), ('press-key', 'Bogus', 'Unknown key'),
+                                         ('hotkey', 'Hyper+A', 'Unknown modifier')):
+                refused = run('orca', 'computer', command, *target, '--key', key, '--json')
+                self.assertIn(reason, json.loads(refused.stdout)['error']['message'])
+            self.assertFalse(actions.exists())
+            computer('hotkey', *target, '--key', 'Alt+W', '--allow-system-shortcut')
+            self.assertEqual(actions.read_text(), 'wtype -M alt -k U0077 -m alt\n')
+            # Orca presses keys in the background in windows it sees; hotkeys it cannot send.
+            native = ('--app', 'Native', '--no-screenshot')
+            self.assertEqual(run('orca', 'computer', 'press-key', *native, '--key', 'Return').stdout, b'native\n')
+            self.assertEqual(computer('hotkey', *native, '--key', 'Ctrl+A')['action']['path'], 'foreground')
+            (tmp / 'active').write_text('{}')
+            before = actions.read_bytes()
+            refused = run('orca', 'computer', 'press-key', *target, '--key', 'Return', '--json')
+            self.assertIn('not focused', json.loads(refused.stdout)['error']['message'])
+            self.assertEqual(actions.read_bytes(), before)
+
+    def test_hyprland_scroll(self):
+        with tempfile.TemporaryDirectory() as raw:
+            tmp = Path(raw)
+            run, window, computer = self.hyprland_bridge(tmp)
+            listener = socket.socket(socket.AF_UNIX)
+            self.addCleanup(listener.close)
+            listener.bind(str(tmp / 'wayland'))
+            listener.listen()
+            listener.settimeout(10)
+            interface = b'zwlr_virtual_pointer_manager_v1\0'
+            axes = []
+
+            def compositor():
+                for _ in range(2):
+                    conn, _ = listener.accept()
+                    with conn, conn.makefile('rb') as stream:
+                        while header := stream.read(8):
+                            target, opcode, size = struct.unpack('=IHH', header)
+                            body = stream.read(size - 8)
+                            if (target, opcode) == (1, 1):
+                                event = struct.pack('=II', 7, len(interface)) + interface + struct.pack('=I', 2)
+                                conn.sendall(struct.pack('=IHH', 2, 0, 8 + len(event)) + event)
+                            elif (target, opcode) == (1, 0):
+                                conn.sendall(struct.pack('=4sHHI', body, 0, 12, 0))
+                            elif (target, opcode) == (5, 7):
+                                axes.append(struct.unpack('=IIii', body)[1:])
+
+            server = threading.Thread(target=compositor, daemon=True)
+            server.start()
+            scroll = ('scroll', '--app', 'Demo', '--window-id', 'hypr-12', '--x', '5', '--y', '6', '--no-screenshot')
+            computer(*scroll, '--direction', 'down', '--pages', '2')
+            computer(*scroll, '--direction', 'left', '--pages', '0.5')
+            server.join(10)
+            # Two pages of a 200-pixel-high window are two wheel notches; the smallest scroll is one.
+            self.assertEqual(axes, [(0, 15 * 256, 1)] * 2 + [(1, -15 * 256, -1)])
+            for extra, reason in ((('--pages', '0'), '--pages'), (('--x', '500'), 'outside')):
+                refused = run('orca', 'computer', *scroll, '--direction', 'down', *extra, '--json')
+                self.assertIn(reason, json.loads(refused.stdout)['error']['message'])
+            native = run('orca', 'computer', 'scroll', '--app', 'Native', '--x', '5', '--y', '6', '--direction', 'down')
+            self.assertEqual(native.stdout, b'native\n')
 
     def test_hyprland_screenshot_needs_shown_workspace(self):
         # Hyprland reports windows on hidden workspaces as visible; grim would copy another window.

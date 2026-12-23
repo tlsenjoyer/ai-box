@@ -87,7 +87,12 @@ orca computer get-app-state --app pid:1234 --json
 ```bash
 orca computer click --app pid:1234 --x 85 --y 90
 printf '%s' 'Пример' | orca computer type-text --app pid:1234 --text-stdin
+orca computer press-key --app pid:1234 --key Return
+orca computer hotkey --app pid:1234 --key CmdOrCtrl+L
+orca computer scroll --app pid:1234 --x 85 --y 90 --direction down --pages 0.5
 ```
+
+`hotkey` и `press-key` отклоняют сочетания, назначенные в Hyprland, и системные вроде `Ctrl+Q`. Добавляйте `--allow-system-shortcut`, только если пользователь просил именно это сочетание. Страница `scroll` примерно равна 80% окна и округляется до щелчков колеса, поэтому проверяйте положение по снимку. Для окон, которые видит Orca, `press-key` и `scroll` без `--restore-window` выполняет она сама.
 
 Клик перемещает настоящий курсор. Перед вводом мост проверяет фокус. Чтобы разрешить переключение окна, добавьте `--restore-window`. Во время ввода не переключайте окна. Снимок видимой области может захватить перекрывающие окна. Окно на другом рабочем столе мост не снимает и помечает `isOffscreen`. Если после действия не удалось получить снимок, проверьте состояние перед повтором. Действия по `--element-index`, дополнительные параметры вроде `--modifiers` и команды для удалённых окружений обрабатывает сама Orca.
 

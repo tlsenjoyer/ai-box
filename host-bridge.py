@@ -541,7 +541,8 @@ def handle(conn):
             paths = OrcaPaths(mounts(), BRIDGE_DIR, windows=binary.lower().endswith('.exe') and not targets_paired_server(args))
             args = paths.arguments(args)
             if (args[:1] == ['computer'] and len(args) > 1
-                    and args[1] in ('list-apps', 'list-windows', 'get-app-state', 'click', 'type-text')
+                    and args[1] in ('list-apps', 'list-windows', 'get-app-state', 'click', 'type-text',
+                                    'press-key', 'hotkey', 'scroll')
                     and os.environ.get('HYPRLAND_INSTANCE_SIGNATURE') and not on_wsl()
                     and not targets_paired_server(args) and not os.environ.get('ORCA_PAIRING_CODE')
                     and os.environ.get('ORCA_ENVIRONMENT', '') in ('', 'local')):
