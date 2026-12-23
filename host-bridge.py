@@ -339,11 +339,11 @@ def open_route(host, port, proxy):
         while not response.endswith(b'\r\n\r\n'):
             part = remote.recv(1)
             if not part or len(response) > 8192:
-                raise ValueError('proxy closed the connection')
+                raise Refused(f'HTTP proxy {proxy} closed the connection before opening {target}')
             response.extend(part)
         status = response.split(b'\r\n', 1)[0].split()
         if len(status) < 2 or not status[0].startswith(b'HTTP/') or status[1] != b'200':
-            raise ValueError('proxy refused CONNECT')
+            raise Refused(f'HTTP proxy {proxy} refused to connect to {target}')
         return remote
     except BaseException:
         remote.close()
@@ -364,21 +364,29 @@ def connect_ssh(conn, args):
         proxy, args = args[1], args[2:]
     host, port = args
     port = parse_port(port)
-    with open_route(host, port, proxy) as remote:
+    route = f'{host}:{port}' + (f' through HTTP proxy {proxy}' if proxy else '')
+    try:
+        remote = open_route(host, port, proxy)
+    except OSError as error:
+        raise Refused(f'cannot connect to {route}: {error.strerror or error}') from error
+    with remote:
         # Only SSH endpoints qualify for the direct host exception.
         banner = bytearray()
         for _ in range(50):
             line = bytearray()
             while not line.endswith(b'\n') and len(line) < 255:
-                part = remote.recv(1)
+                try:
+                    part = remote.recv(1)
+                except OSError as error:
+                    raise Refused(f'no SSH banner from {route}: {error.strerror or error}') from error
                 if not part:
-                    raise ValueError('missing SSH banner')
+                    raise Refused(f'no SSH banner from {route}: connection closed')
                 line.extend(part)
             banner.extend(line)
             if line.startswith((b'SSH-2.0-', b'SSH-1.99-')):
                 break
         else:
-            raise ValueError('not an SSH endpoint')
+            raise Refused(f'{route} is not an SSH endpoint')
         frame(conn, b'O', bytes(banner))
         remote.settimeout(None)
 

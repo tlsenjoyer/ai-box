@@ -340,6 +340,55 @@ class Integrations(unittest.TestCase):
                     listener.close()
                     thread.join(timeout=5)
 
+    def test_ssh_failure_names_its_cause(self):
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as raw:
+            run = self.bridge(Path(raw))
+
+            def endpoint(reply):
+                listener = socket.create_server(('127.0.0.1', 0))
+                self.addCleanup(listener.close)
+
+                def serve():
+                    remote, _ = listener.accept()
+                    with remote:
+                        if reply.startswith(b'HTTP/1.1 403'):
+                            remote.recv(1024)
+                        remote.sendall(reply)
+                threading.Thread(target=serve, daemon=True).start()
+                return f'127.0.0.1:{listener.getsockname()[1]}'
+
+            with socket.socket() as unused:
+                unused.bind(('127.0.0.1', 0))  # bound but not listening: connections are refused
+                closed = f'127.0.0.1:{unused.getsockname()[1]}'
+                web, silent, proxy = endpoint(b'hello\n' * 50), endpoint(b''), endpoint(b'HTTP/1.1 403 Forbidden\r\n\r\n')
+                for args, message in [
+                    (closed.split(':'), f'cannot connect to {closed}: Connection refused'),
+                    (web.split(':'), f'{web} is not an SSH endpoint'),
+                    (silent.split(':'), f'no SSH banner from {silent}: connection closed'),
+                    (['--http-proxy', closed, 'node.example', '22'],
+                     f'cannot connect to node.example:22 through HTTP proxy {closed}: Connection refused'),
+                    (['--http-proxy', proxy, 'node.example', '22'],
+                     f'HTTP proxy {proxy} refused to connect to node.example:22'),
+                ]:
+                    with self.subTest(message=message):
+                        result = run('connect', *args)
+                        self.assertEqual(result.returncode, 1)
+                        self.assertEqual(result.stderr.decode(), f'ai-box: {message}\n')
+
+        bridge = self.load_bridge()
+        silent = mock.MagicMock()
+        silent.__enter__.return_value = silent
+        silent.recv.side_effect = TimeoutError('timed out')
+        for connection, message in [
+            (dict(side_effect=TimeoutError('timed out')), 'cannot connect to server:22: timed out'),
+            (dict(return_value=silent), 'no SSH banner from server:22: timed out'),
+        ]:
+            with self.subTest(message=message), mock.patch.object(bridge.socket, 'create_connection', **connection), \
+                    self.assertRaises(bridge.Refused) as caught:
+                bridge.connect_ssh(None, ['server', '22'])
+            self.assertEqual(str(caught.exception), message)
+
     def test_ssh_through_http_proxy(self):
         for reply, expected in [(b'HTTP/1.1 200 Connection established\r\n\r\n', b'0'),
                                 (b'HTTP/1.1 403 Forbidden\r\n\r\n', b'1')]:
