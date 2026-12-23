@@ -78,6 +78,8 @@ services:
       HOST_MCP_PORTS: ${HOST_MCP_PORTS:-}
     volumes:
       - ${HOST_BRIDGE_DIR:?Start using ai-box}:/run/ai-box-host:ro
+      # Same path as on the host, so Orca can preview the screenshots the agent opens.
+      - ${HOST_BRIDGE_DIR:?Start using ai-box}/files:${HOST_BRIDGE_DIR:?Start using ai-box}/files:ro
       - /var/run/docker.sock:/var/run/docker.sock
       - agent-home:/home/agent
       # Read-write so ai-box-apt can record packages for the next image build.

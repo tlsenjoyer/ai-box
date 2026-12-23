@@ -255,17 +255,21 @@ class OrcaPaths:
                 return str(inside / host.relative_to(mounted))
         if not self.bridge_dir or not os.path.isfile(host):
             return None
+        files = self.bridge_dir / 'files'
+        if within(host, PurePosixPath(files)):
+            return str(host)  # Already shared, for example a Hyprland screenshot.
         stat = os.stat(host)
         if stat.st_mtime < self.started - 2:
             return None  # Only files this command produced, not paths it merely mentions.
         if stat.st_size > MAX_COPY:
             raise Refused(f'{host.name} is larger than {MAX_COPY >> 20} MB and was not copied into the container; '
                           'save it into a project directory instead (for example with --path).')
-        files = self.bridge_dir / 'files'
         files.mkdir(exist_ok=True)
         target = files / f'{uuid.uuid4().hex[:8]}-{host.name}'
         shutil.copyfile(host, target)
-        return str(CONTAINER_BRIDGE_DIR / 'files' / target.name)
+        # The container mounts this directory at its host path too, so Orca's chat can preview the images
+        # the agent opens. Windows Orca cannot open a Linux path either way.
+        return str((CONTAINER_BRIDGE_DIR if self.windows else self.bridge_dir) / 'files' / target.name)
 
     def resolve(self, text):
         """Container path for printed text that names an existing host path, trying shorter prefixes."""
@@ -542,7 +546,7 @@ def handle(conn):
                     and not targets_paired_server(args) and not os.environ.get('ORCA_PAIRING_CODE')
                     and os.environ.get('ORCA_ENVIRONMENT', '') in ('', 'local')):
                 args = ['-I', str(Path(__file__).with_name('hyprland.py')), binary,
-                        str(BRIDGE_DIR), str(MAX_COPY), str(CONTAINER_BRIDGE_DIR), *args]
+                        str(BRIDGE_DIR), str(MAX_COPY), str(BRIDGE_DIR), *args]
                 binary = sys.executable
         if tool == 'ping':
             args = ping_args(args)

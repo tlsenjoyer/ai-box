@@ -837,6 +837,7 @@ def launch(name, rest, force_build=False, verbose=False, diagnostics=None, shell
 
     bridge_dir = Path(tempfile.mkdtemp(prefix='ai-box-host.'))
     env['HOST_BRIDGE_DIR'] = str(bridge_dir)
+    (bridge_dir / 'files').mkdir(mode=0o700)  # a mount source: Docker would create a missing one as root
     timezone_file = bridge_dir / 'timezone'
     timezone_file.write_text(env['TZ'] + '\n')
     os.chmod(timezone_file, 0o644)

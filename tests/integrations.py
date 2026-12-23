@@ -73,8 +73,9 @@ class Integrations(unittest.TestCase):
             self.assertEqual(computer('list-windows', '--app', 'Demo')['windows'][0]['id'], 'hypr-12')
             state = computer('get-app-state', '--app', 'pid:42')
             path = Path(state['screenshot']['path'])
-            self.assertEqual(str(path.parent), '/run/ai-box-host/files')
-            self.assertEqual((tmp / 'files' / path.name).read_bytes(), b'PNG')
+            self.assertEqual(path.parent, tmp / 'files')
+            self.assertEqual(path.read_bytes(), b'PNG')
+            self.assertEqual(list((tmp / 'files').iterdir()), [path])
             (tmp / 'failed').touch()
             state = computer('get-app-state', '--app', 'pid:42')
             self.assertEqual(state['snapshot']['treeText'], 'button')
@@ -814,8 +815,9 @@ class Integrations(unittest.TestCase):
                 lines = output[b'O'].decode().splitlines()
                 self.assertEqual(lines[0], f'upload --files {project}/a.txt')
                 copied = json.loads(lines[1])['path']
-                self.assertTrue(copied.startswith('/run/ai-box-host/files/'))
-                self.assertEqual((tmp / 'files' / Path(copied).name).read_text(), 'x')
+                # The host path, which Orca can open for its chat preview.
+                self.assertEqual(Path(copied).parent, tmp / 'files')
+                self.assertEqual(Path(copied).read_text(), 'x')
                 output = run(['download', '--path', '/tmp/outside.png'])
                 self.assertEqual(output[b'X'], b'1')
                 self.assertIn(b'not in a mounted directory', output[b'E'])
