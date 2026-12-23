@@ -14,16 +14,17 @@ fi
 if [[ -d /run/session-import ]]; then
     python3 /usr/local/lib/ai-box/session-import.py --install /run/session-import
 fi
+# Background helpers get no stdout: otherwise a caller reading this script's output waits for them forever.
 if [[ -d /run/ai-box-host/orca-paste ]]; then
     python3 /usr/local/lib/ai-box/host-bridge.py --sync-paste-once || true
-    python3 /usr/local/lib/ai-box/host-bridge.py --sync-paste 2>/dev/null &
+    python3 /usr/local/lib/ai-box/host-bridge.py --sync-paste >/dev/null 2>&1 &
 fi
 # Host MCP servers that speak HTTP expect 127.0.0.1:PORT, so serve each one there through host-mcp.
 # Sessions of one profile share this port; a session that finds it taken retries until it frees up.
 for entry in ${HOST_MCP_PORTS:-}; do
     (while :; do
-        socat "TCP-LISTEN:${entry#*=},bind=127.0.0.1,reuseaddr,fork" "EXEC:host-mcp ${entry%%=*}" 2>/dev/null
+        socat "TCP-LISTEN:${entry#*=},bind=127.0.0.1,reuseaddr,fork" "EXEC:host-mcp ${entry%%=*}"
         sleep 2
-    done) &
+    done) >/dev/null 2>&1 &
 done
 exec "$@"
