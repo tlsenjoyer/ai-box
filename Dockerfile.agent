@@ -129,6 +129,9 @@ ENV ORCA_CLI_COMMAND=orca
 RUN rm -f /etc/localtime && cp /usr/share/zoneinfo/Etc/UTC /etc/localtime
 COPY powershell-clipboard.sh /usr/local/bin/powershell.exe
 COPY ensure-locale.sh /usr/local/bin/ensure-locale.sh
+COPY procps-shim.sh /usr/local/lib/ai-box/procps-shim.sh
+RUN chmod 755 /usr/local/lib/ai-box/procps-shim.sh \
+    && for tool in pgrep pkill; do ln -sf /usr/local/lib/ai-box/procps-shim.sh /usr/local/bin/$tool; done
 COPY agent-entrypoint.sh /usr/local/bin/agent-entrypoint
 COPY ai-box-apt.py /usr/local/lib/ai-box/ai-box-apt.py
 RUN chmod 755 /usr/local/lib/ai-box/ai-box-apt.py \

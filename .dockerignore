@@ -12,5 +12,6 @@
 !host-bridge.py
 !session-import.py
 !powershell-clipboard.sh
+!procps-shim.sh
 !ai-box-apt.py
 !packages/apt.txt

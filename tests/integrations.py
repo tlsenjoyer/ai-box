@@ -557,6 +557,26 @@ class Integrations(unittest.TestCase):
                 for listener in (unix, tcp, unlisted):
                     listener.close()
 
+    def test_pgrep_and_pkill_ignore_the_calling_shell(self):
+        with tempfile.TemporaryDirectory() as raw:
+            for tool in ('pgrep', 'pkill'):
+                (Path(raw) / tool).symlink_to(ROOT / 'procps-shim.sh')
+            env = {**os.environ, 'PATH': f'{raw}:' + os.environ['PATH']}
+            name = f'aibox-{uuid.uuid4().hex}'
+
+            def shell(script):
+                return subprocess.run(['bash', '-c', script], env=env, capture_output=True, text=True, timeout=10)
+            self.assertEqual(shell(f'while pgrep -f {name}; do sleep .1; done; echo done').stdout, 'done\n')
+            self.assertEqual(shell(f'pkill -f {name}; echo "code $?"').stdout, 'code 1\n')
+            # Other processes still match, with every spelling of the signal.
+            for signal_args in ('', '-9', '-KILL', '--signal TERM'):
+                with self.subTest(signal_args=signal_args):
+                    target = subprocess.Popen(['bash', '-c', 'read -r _', name], stdin=subprocess.PIPE)
+                    self.addCleanup(target.stdin.close)
+                    self.assertEqual(shell(f'pgrep -f {name}; echo').stdout.split(), [str(target.pid)])
+                    self.assertEqual(shell(f'pkill {signal_args} -f {name}; echo "code $?"').stdout, 'code 0\n')
+                    self.assertLess(target.wait(timeout=5), 0)
+
     def test_docker_port_reaches_only_ports_containers_publish(self):
         with tempfile.TemporaryDirectory() as raw:
             tmp = Path(raw)

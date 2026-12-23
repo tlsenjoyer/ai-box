@@ -12,6 +12,9 @@ done
 for lib in libatk-1.0.so.0 libatk-bridge-2.0.so.0 libatspi.so.0 libXcomposite.so.1 libXdamage.so.1 libgbm.so.1 libnss3.so libasound.so.2 libxkbcommon.so.0; do
     ldconfig -p | grep -Fq "$lib" || { echo "FAIL: missing Chromium library $lib"; exit 1; }
 done
+# pgrep and pkill ignore the shell that calls them, even when its command line contains the pattern.
+timeout 10 bash -c 'while pgrep -f no-such-program-7f3a >/dev/null; do sleep 0.1; done' \
+    || { echo "FAIL: pgrep -f matches its own shell"; exit 1; }
 # sudo is the ai-box-apt shim: it refuses anything but apt installs and points to ai-box-apt.
 test "$(readlink -f "$(command -v sudo)")" = /usr/local/lib/ai-box/ai-box-apt.py
 if sudo true 2>/dev/null; then echo "FAIL: sudo must refuse non-apt commands"; exit 1; fi
