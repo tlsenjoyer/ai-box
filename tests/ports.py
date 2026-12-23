@@ -98,7 +98,7 @@ class Gateway:
         self.ip = docker('inspect', '-f', '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}',
                          self.name).stdout.strip()
         self.router = self.exec('sh', '-c', "ip -4 route show default dev eth0 | awk 'NR==1 {print $3}'").stdout.strip()
-        self.bridge = None
+        self.bridge = self.host_bridge = self.docker_listener = None
 
     def exec(self, *args, check=True, **kwargs):
         return docker('exec', self.name, *args, check=check, **kwargs)
@@ -114,6 +114,32 @@ class Gateway:
         self.bridge = subprocess.Popen([sys.executable, str(ROOT / 'portfwd.py'), 'bridge',
                                         '--container', self.name, '--state', str(self.state)])
 
+    def start_docker_ports(self, blocked=''):
+        """The host bridge plus the agent-side listeners, unprivileged and in the gateway's namespace."""
+        self.host_bridge = subprocess.Popen(
+            [sys.executable, str(ROOT / 'host-bridge.py'), '--serve', str(self.tmp / 'control.sock')],
+            env={**os.environ, 'BLOCKED_DOCKER_PORTS': blocked})
+        eventually((self.tmp / 'control.sock').is_socket, what='host bridge')
+        self.docker_listener = f'{self.name}-agent'
+        docker('run', '-d', '--name', self.docker_listener, '--network', f'container:{self.name}',
+               '--user', str(os.getuid()), '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges',
+               '-v', f'{self.tmp}:/run/ai-box-host:ro', '-v', f'{ROOT}/host-bridge.py:/host-bridge.py:ro',
+               '--entrypoint', 'python3', IMAGE, '/host-bridge.py', '--docker-ports')
+
+    def ask(self, port, payload=b''):
+        """What a client inside the profile gets from localhost:port, or None if the connection is refused."""
+        result = self.exec('python3', '-c',
+                           'import socket,sys\n'
+                           'try: s=socket.create_connection(("127.0.0.1", int(sys.argv[1])), 5)\n'
+                           'except ConnectionRefusedError: sys.exit(3)\n'
+                           's.sendall(sys.argv[2].encode()*1000); s.shutdown(socket.SHUT_WR)\n'
+                           'out=b""\n'
+                           'while data:=s.recv(65536): out+=data\n'
+                           'sys.stdout.write(out.decode())', str(port), payload.decode(), check=False)
+        if result.returncode not in (0, 3):
+            raise AssertionError(result.stderr)
+        return result.stdout.encode() if result.returncode == 0 else None
+
     def forwards(self):
         try:
             return json.loads(self.state.read_text())
@@ -124,6 +150,11 @@ class Gateway:
         if self.bridge:
             self.bridge.terminate()
             self.bridge.wait(timeout=10)
+        if self.docker_listener:
+            docker('rm', '-f', self.docker_listener, check=False)
+        if self.host_bridge:
+            self.host_bridge.terminate()
+            self.host_bridge.wait(timeout=10)
         docker('rm', '-f', self.name, check=False)
         subprocess.run(['rm', '-rf', str(self.tmp)])
 
@@ -274,6 +305,42 @@ class PortForwarding(unittest.TestCase):
         first.bridge.terminate()
         first.bridge.wait(timeout=10)
         eventually(lambda: port in second.forwards()['forwarded'], what='second takes the freed port')
+
+    def publish(self, port):
+        container = docker('run', '-d', '-p', f'127.0.0.1:{port}:8000', '--entrypoint', 'python3', IMAGE,
+                           '-c', ECHO_SERVER, '0.0.0.0', '8000').stdout.strip()
+        self.addCleanup(docker, 'rm', '-f', container, check=False)
+        return container
+
+    def test_docker_ports_answer_on_localhost_and_leave_the_host_port_free(self):
+        gw = self.gateway()
+        port, blocked, plain = free_port(), free_port(), free_port()
+        host_only = socket.create_server(('127.0.0.1', plain))
+        self.addCleanup(host_only.close)
+        gw.start_bridge()
+        gw.start_docker_ports(blocked=str(blocked))
+        self.publish(blocked)
+        expected = b'hello\n' + b'ping' * 1000 + b'bye'
+        for _ in range(3):  # a stopped container frees the port, so the next `docker run -p` can take it
+            container = self.publish(port)
+            eventually(lambda: gw.ask(port, b'ping') == expected, what='Docker port on localhost')
+            time.sleep(1.5)  # at least one forwarder poll while the listener is open
+            docker('rm', '-f', container)
+        eventually(lambda: gw.ask(port) is None, what='listener withdrawal')
+        self.assertIsNone(gw.ask(blocked))
+        self.assertIsNone(gw.ask(plain))
+        self.assertEqual((gw.forwards()['forwarded'], gw.forwards()['waiting']), ([], []))
+
+    def test_own_server_wins_over_a_docker_port(self):
+        gw = self.gateway()
+        port, control = free_port(), free_port()
+        docker('exec', '-d', gw.name, 'python3', '-c', ECHO_SERVER.replace('hello', 'own'), '127.0.0.1', str(port))
+        eventually(lambda: gw.ask(port) == b'own\nbye', what='own server')
+        gw.start_docker_ports()
+        self.publish(port)
+        self.publish(control)
+        eventually(lambda: gw.ask(control) == b'hello\nbye', what='control Docker port')
+        self.assertEqual(gw.ask(port), b'own\nbye')
 
     def test_relay_refuses_service_ports(self):
         gw = self.gateway()

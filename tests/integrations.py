@@ -557,6 +557,70 @@ class Integrations(unittest.TestCase):
                 for listener in (unix, tcp, unlisted):
                     listener.close()
 
+    def test_docker_port_reaches_only_ports_containers_publish(self):
+        with tempfile.TemporaryDirectory() as raw:
+            tmp = Path(raw)
+            services = [socket.create_server(('127.0.0.1', 0)) for _ in range(4)]
+            published, unpublished, blocked, other_address = (s.getsockname()[1] for s in services)
+
+            def answer(listener):
+                while True:
+                    try:
+                        remote, _ = listener.accept()
+                    except OSError:
+                        return
+                    with remote:
+                        while data := remote.recv(65536):
+                            remote.sendall(b'echo:' + data)
+            for service in services:
+                threading.Thread(target=answer, args=(service,), daemon=True).start()
+                self.addCleanup(service.close)
+
+            def entry(port, ip='0.0.0.0', kind='tcp'):
+                return {'IP': ip, 'PrivatePort': 5432, 'PublicPort': port, 'Type': kind}
+            containers = [{'Ports': [entry(published), entry(published, '::'), {'PrivatePort': 80, 'Type': 'tcp'}]},
+                          {'Ports': [entry(blocked, '127.0.0.1'), entry(17080), entry(other_address, '192.0.2.1'),
+                                     entry(unpublished, kind='udp')]}, {'Ports': None}]
+            docker = socket.socket(socket.AF_UNIX)
+            docker.bind(str(tmp / 'docker.sock'))
+            docker.listen(16)
+            self.addCleanup(docker.close)
+
+            def docker_api():
+                while True:
+                    try:
+                        client, _ = docker.accept()
+                    except OSError:
+                        return
+                    with client:
+                        client.recv(65536)
+                        body = json.dumps(containers).encode()
+                        client.sendall(b'HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n' % len(body) + body)
+            threading.Thread(target=docker_api, daemon=True).start()
+            run = self.bridge(tmp, AI_BOX_DOCKER_SOCKET=str(tmp / 'docker.sock'), BLOCKED_DOCKER_PORTS=f' {blocked}, 1')
+
+            result = run('docker-port', str(published), data=b'hi')
+            self.assertEqual((result.returncode, result.stdout), (0, b'echo:hi'))
+            for port in (unpublished, blocked, other_address, 17080):
+                with self.subTest(port=port):
+                    result = run('docker-port', str(port), data=b'hi')
+                    self.assertEqual((result.returncode, result.stdout), (1, b''))
+                    self.assertIn(b'not published', result.stderr)
+            # The list is streamed: one line now, another one after a container stops.
+            with socket.socket(socket.AF_UNIX) as conn:
+                conn.settimeout(5)
+                conn.connect(str(tmp / 'control.sock'))
+                request = json.dumps(dict(tool='docker-ports', args=[], cwd=raw)).encode()
+                conn.sendall(struct.pack('!I', len(request)) + request)
+                stream = conn.makefile('rb')
+
+                def line():
+                    self.assertEqual(stream.read(1), b'O')
+                    return stream.read(struct.unpack('!I', stream.read(4))[0])
+                self.assertEqual(line(), f'{published}\n'.encode())
+                containers.clear()
+                self.assertEqual(line(), b'\n')
+
     def test_host_mcp_config_validation(self):
         import importlib.util
         spec = importlib.util.spec_from_file_location('host_bridge', ROOT / 'host-bridge.py')

@@ -19,6 +19,10 @@ if [[ -d /run/ai-box-host/orca-paste ]]; then
     python3 /usr/local/lib/ai-box/host-bridge.py --sync-paste-once || true
     python3 /usr/local/lib/ai-box/host-bridge.py --sync-paste >/dev/null 2>&1 &
 fi
+# Ports published by the host's Docker containers answer on localhost here too, as they do on the host.
+if [[ -S /run/ai-box-host/control.sock ]]; then
+    python3 /usr/local/lib/ai-box/host-bridge.py --docker-ports >/dev/null 2>&1 &
+fi
 # Host MCP servers that speak HTTP expect 127.0.0.1:PORT, so serve each one there through host-mcp.
 # Sessions of one profile share this port; a session that finds it taken retries until it frees up.
 for entry in ${HOST_MCP_PORTS:-}; do

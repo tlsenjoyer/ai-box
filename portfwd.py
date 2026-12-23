@@ -20,7 +20,9 @@ from pathlib import Path
 RELAY_PORT = 17080
 SERVICE_PORTS = {53, RELAY_PORT}  # the resolver and the relay itself are never forwarded
 POLL_SECONDS = 1.0
-FORWARDABLE_ADDRESSES = {'127.0.0.1', '0.0.0.0', '*'}  # reachable as 127.0.0.1 inside the namespace
+# Reachable as 127.0.0.1 inside the namespace. 127.0.0.1%lo is absent on purpose: host-bridge.py marks its
+# listeners for the host's own Docker ports that way, and they must never be forwarded back.
+FORWARDABLE_ADDRESSES = {'127.0.0.1', '0.0.0.0', '*'}
 
 
 def listening_ports(ss_output):

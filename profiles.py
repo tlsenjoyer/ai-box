@@ -59,6 +59,8 @@ def settings(name='NAME'):
                 agent_defaults={'agy': AGY_BLOCKED_DOMAINS, 'claude': CLAUDE_BLOCKED_DOMAINS}),
         Setting('HOST_PORTS', 'Comma-separated TCP ports of the host (docker-bridge address) the agent may reach.',
                 default=''),
+        Setting('BLOCKED_DOCKER_PORTS', 'Comma-separated published Docker ports to keep off the agent\'s localhost, '
+                'e.g. a proxy running in Docker.', default=''),
     ]
 
 
@@ -162,6 +164,11 @@ def check_blocked_domains(raw):
 def check_host_ports(raw):
     """Raise ValueError unless `raw` is a valid HOST_PORTS list (same rules as the gateway)."""
     _gateway_config().host_ports({'HOST_PORTS': raw})
+
+
+def check_blocked_docker_ports(raw):
+    """Raise ValueError unless `raw` is a valid BLOCKED_DOCKER_PORTS list (same rules as HOST_PORTS)."""
+    _gateway_config().host_ports({'BLOCKED_DOCKER_PORTS': raw}, 'BLOCKED_DOCKER_PORTS')
 
 
 def is_home_or_ancestor(path):

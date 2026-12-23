@@ -4,11 +4,13 @@ import base64
 import errno
 import json
 import getopt
+import http.client
 import io
 import ipaddress
 import os
 from pathlib import Path, PurePosixPath
 import re
+import select
 import shutil
 import signal
 import socket
@@ -21,7 +23,7 @@ import threading
 import time
 import uuid
 
-TOOLS = {'connect', 'ping', 'orca', 'clipboard', 'mcp'}
+TOOLS = {'connect', 'ping', 'orca', 'clipboard', 'mcp', 'docker-ports', 'docker-port'}
 # Writing through Windows PowerShell, unlike the WSLg X11 clipboard sync, puts copies into Win+V history.
 CLIPBOARD_SCRIPTS = {
     'set': '[Console]::InputEncoding = [Text.Encoding]::UTF8; Set-Clipboard -Value ([Console]::In.ReadToEnd())',
@@ -60,6 +62,8 @@ WINDOWS_POWERSHELL = '/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.
 CHILDREN = set()
 MCP_NAME = re.compile(r'[a-z0-9][a-z0-9_-]{0,63}')
 RESERVED_PORTS = {53, 17080}  # the profile's resolver and port-forwarding relay
+DOCKER_SOCKET = os.environ.get('AI_BOX_DOCKER_SOCKET', '/var/run/docker.sock')
+DOCKER_POLL_SECONDS = 0.5
 
 
 def host_mcp_path(environ=os.environ):
@@ -410,6 +414,68 @@ def connect_mcp(conn, args):
         remote.connect(target)
     else:
         remote = socket.create_connection(('127.0.0.1', target), timeout=15)
+    pipe_remote(conn, remote)
+
+
+class DockerConnection(http.client.HTTPConnection):
+    def __init__(self):
+        super().__init__('docker', timeout=5)
+
+    def connect(self):
+        self.sock = socket.socket(socket.AF_UNIX)
+        self.sock.settimeout(self.timeout)
+        self.sock.connect(DOCKER_SOCKET)
+
+
+def docker_ports():
+    """TCP ports that running containers publish on the host's 127.0.0.1, minus reserved and blocked ones."""
+    connection = DockerConnection()
+    try:
+        connection.request('GET', '/containers/json')
+        response = connection.getresponse()
+        if response.status != 200:
+            raise OSError(f'Docker API answered {response.status}')
+        containers = json.loads(response.read())
+    except http.client.HTTPException as error:
+        raise OSError('Docker API failed') from error
+    finally:
+        connection.close()
+    blocked = {int(port) for port in os.environ.get('BLOCKED_DOCKER_PORTS', '').replace(',', ' ').split()}
+    return {entry['PublicPort'] for container in containers for entry in container.get('Ports') or []
+            if entry.get('PublicPort') and entry.get('Type') == 'tcp'
+            and entry.get('IP', '') in ('', '0.0.0.0', '127.0.0.1')} - RESERVED_PORTS - blocked
+
+
+def stream_docker_ports(conn, args):
+    """Send the list of reachable Docker ports, one line per change, until the caller disconnects."""
+    if args:
+        raise ValueError('docker-ports takes no arguments')
+    sent = None
+    while True:
+        try:
+            ports = docker_ports()
+        except (OSError, ValueError):
+            ports = sent  # a restarting Docker daemon must not close the listeners
+        if ports is not None and ports != sent:
+            frame(conn, b'O', (' '.join(map(str, sorted(ports))) + '\n').encode())
+            sent = ports
+        if select.select([conn], [], [], DOCKER_POLL_SECONDS)[0]:
+            return
+
+
+def connect_docker_port(conn, args):
+    """Pipe bytes to a host port only while a running container publishes it."""
+    if len(args) != 1:
+        raise ValueError('docker-port takes one port')
+    port = parse_port(args[0])
+    if port not in docker_ports():
+        raise Refused(f'port {port} is not published by a running Docker container or is blocked')
+    remote = socket.create_connection(('127.0.0.1', port), timeout=15)
+    remote.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    pipe_remote(conn, remote)
+
+
+def pipe_remote(conn, remote):
     with remote:
         remote.settimeout(None)
 
@@ -446,6 +512,12 @@ def handle(conn):
             return
         if tool == 'mcp':
             connect_mcp(conn, args)
+            return
+        if tool == 'docker-ports':
+            stream_docker_ports(conn, args)
+            return
+        if tool == 'docker-port':
+            connect_docker_port(conn, args)
             return
         binary = shutil.which(tool)
         paths = None
@@ -879,11 +951,7 @@ def windows_xclip(path, operation):
 
 def request_tool(path, tool, args, stdout=None, send_stdin=True):
     stdout = stdout or sys.stdout.buffer
-    with socket.socket(socket.AF_UNIX) as conn:
-        conn.connect(path)
-        request = json.dumps(dict(tool=tool, args=args, cwd=os.getcwd())).encode()
-        conn.sendall(struct.pack('!I', len(request)) + request)
-
+    with open_request(path, tool, args) as conn:
         def send_input():
             try:
                 while data := os.read(0, 65536):
@@ -897,8 +965,7 @@ def request_tool(path, tool, args, stdout=None, send_stdin=True):
         else:
             conn.shutdown(socket.SHUT_WR)
         while True:
-            kind = receive(conn, 1)
-            data = receive(conn, struct.unpack('!I', receive(conn, 4))[0])
+            kind, data = read_frame(conn)
             if kind == b'X':
                 return int(data)
             out = stdout if kind == b'O' else sys.stderr.buffer
@@ -906,9 +973,111 @@ def request_tool(path, tool, args, stdout=None, send_stdin=True):
             out.flush()
 
 
+def open_request(path, tool, args):
+    conn = socket.socket(socket.AF_UNIX)
+    try:
+        conn.connect(path)
+        request = json.dumps(dict(tool=tool, args=args, cwd=os.getcwd())).encode()
+        conn.sendall(struct.pack('!I', len(request)) + request)
+    except BaseException:
+        conn.close()
+        raise
+    return conn
+
+
+def read_frame(conn):
+    kind = receive(conn, 1)
+    return kind, receive(conn, struct.unpack('!I', receive(conn, 4))[0])
+
+
+def forward_docker_client(path, port, local):
+    """Join one local connection to the host's Docker port through the bridge."""
+    try:
+        with local, open_request(path, 'docker-port', [str(port)]) as conn:
+            def send_input():
+                try:
+                    while data := local.recv(65536):
+                        conn.sendall(data)
+                    conn.shutdown(socket.SHUT_WR)
+                except OSError:
+                    close_quietly(conn)
+
+            threading.Thread(target=send_input, daemon=True).start()
+            try:
+                while True:
+                    kind, data = read_frame(conn)
+                    if kind == b'X':
+                        break
+                    if kind == b'O':
+                        local.sendall(data)
+            finally:
+                close_quietly(local)  # wakes send_input
+    except (OSError, EOFError):
+        pass
+
+
+def open_docker_listener(port):
+    """Listen on 127.0.0.1:port bound to the `lo` device.
+
+    `ss` then shows 127.0.0.1%lo, which portfwd.py does not forward. Otherwise it would take the port on the
+    host when the container stops, and the next `docker run -p` would fail."""
+    listener = socket.socket()
+    try:
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, b'lo\0')
+        listener.bind(('127.0.0.1', port))
+        listener.listen(128)
+        listener.setblocking(False)
+    except OSError:
+        listener.close()
+        raise
+    return listener
+
+
+def serve_docker_ports(path):
+    """Keep one loopback listener per Docker port of the host, following containers as they start and stop.
+
+    A port already in use here stays with its owner (the agent's own server or another session of this
+    profile) and is retried."""
+    listeners = {}
+    while True:
+        try:
+            with open_request(path, 'docker-ports', []) as conn:
+                wanted = set()
+                while True:
+                    for port in set(listeners) - wanted:
+                        listeners.pop(port).close()
+                    for port in wanted - set(listeners):
+                        try:
+                            listeners[port] = open_docker_listener(port)
+                        except OSError:
+                            pass  # in use, or below 1024
+                    ports = {listener: port for port, listener in listeners.items()}
+                    for ready in select.select([conn, *ports], [], [], 1)[0]:
+                        if ready is conn:
+                            kind, data = read_frame(conn)
+                            if kind == b'X':
+                                raise OSError('host bridge refused docker-ports')
+                            if kind == b'O':
+                                wanted = {int(port) for port in data.split()}
+                            continue
+                        try:
+                            local, _ = ready.accept()
+                        except OSError:
+                            continue
+                        local.setblocking(True)
+                        local.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                        threading.Thread(target=forward_docker_client, args=(path, ports[ready], local),
+                                         daemon=True).start()
+        except (OSError, EOFError, ValueError):
+            time.sleep(2)
+
+
 if __name__ == '__main__':
     if sys.argv[1:2] == ['--serve']:
         serve(sys.argv[2])
+    elif sys.argv[1:2] == ['--docker-ports']:
+        serve_docker_ports(sys.argv[2] if len(sys.argv) > 2 else '/run/ai-box-host/control.sock')
     elif sys.argv[1:2] in (['--sync-paste-once'], ['--sync-paste']):
         mirror_arg = sys.argv[2] if len(sys.argv) > 2 else str(CONTAINER_BRIDGE_DIR / PASTE_DIR_NAME)
         target_arg = sys.argv[3] if len(sys.argv) > 3 else '/tmp'

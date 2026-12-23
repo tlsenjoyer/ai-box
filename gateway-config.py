@@ -135,12 +135,12 @@ def _csv(raw):
     return [part.strip() for part in raw.split(',')] if raw else []
 
 
-def host_ports(env):
+def host_ports(env, key='HOST_PORTS'):
     """TCP ports of the docker-bridge host address that the profile may reach (default: none)."""
     ports = []
-    for item in _csv(env.get('HOST_PORTS')):
+    for item in _csv(env.get(key)):
         if not (item.isascii() and item.isdigit() and 1 <= int(item) <= 65535):
-            raise ValueError('HOST_PORTS must list TCP ports 1..65535')
+            raise ValueError(f'{key} must list TCP ports 1..65535')
         if int(item) not in ports:
             ports.append(int(item))
     return ports

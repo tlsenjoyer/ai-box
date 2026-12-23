@@ -358,11 +358,12 @@ def persistent_hostname(name):
     return hostname
 
 
-def start_host_bridge(bridge_dir, mounts):
+def start_host_bridge(bridge_dir, mounts, blocked_docker_ports=''):
     # The bridge maps paths between the container and host tools through these mounts.
     process = subprocess.Popen([sys.executable, str(INFRA / 'host-bridge.py'), '--serve',
                                 str(bridge_dir / 'control.sock')],
-                               env={**os.environ, 'AI_BOX_MOUNTS': json.dumps(mounts)})
+                               env={**os.environ, 'AI_BOX_MOUNTS': json.dumps(mounts),
+                                    'BLOCKED_DOCKER_PORTS': blocked_docker_ports})
     for _ in range(50):
         if (bridge_dir / 'control.sock').is_socket():
             return process
@@ -750,6 +751,7 @@ def launch(name, rest, force_build=False, verbose=False, diagnostics=None, shell
         die('BOX_HOSTNAME must be a valid hostname')
     try:
         profiles.check_host_ports(env['HOST_PORTS'])
+        profiles.check_blocked_docker_ports(env['BLOCKED_DOCKER_PORTS'])
         profiles.check_blocked_domains(env['BLOCKED_DOMAINS'])
         mounts = profiles.parse_mounts(env['MOUNTS'])
     except ValueError as error:
@@ -831,7 +833,7 @@ def launch(name, rest, force_build=False, verbose=False, diagnostics=None, shell
         subprocess.run(['rm', '-rf', '--', str(bridge_dir)])
     try:
         if diagnostics is None:
-            bridge = start_host_bridge(bridge_dir, mounts)
+            bridge = start_host_bridge(bridge_dir, mounts, env['BLOCKED_DOCKER_PORTS'])
         import_args = []
         if import_sessions:
             sources = [str(Path.home() / '.claude' / 'projects')]

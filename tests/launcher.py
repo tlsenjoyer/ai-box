@@ -21,7 +21,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 WATCH = ['WORKSPACE_DIR', 'SOCKS5_RESOLVED_IP', 'BOX_HOSTNAME', 'GIT_AUTHOR_NAME',
          'GIT_AUTHOR_EMAIL', 'GIT_COMMITTER_NAME', 'GIT_COMMITTER_EMAIL', 'TZ', 'BOX_LOCALE',
-         'BLOCKED_DOMAINS', 'HOST_PORTS', 'AGENT', 'EXPECTED_EXIT_COUNTRY',
+         'BLOCKED_DOMAINS', 'HOST_PORTS', 'BLOCKED_DOCKER_PORTS', 'AGENT', 'EXPECTED_EXIT_COUNTRY',
          'PROFILE_PROXY_CONFIG', 'DOCKER_BUILDKIT', 'COMPOSE_DOCKER_CLI_BUILD', 'HOST_MCP_PORTS']
 FAKE_DOCKER = '''#!/usr/bin/env python3
 import json, os, sys, time
@@ -646,6 +646,15 @@ elif sys.argv[1:2] == ['rename-window'] and sys.argv[-1] == os.environ.get('FAKE
         self.assertEqual(self.final_run(self.run_box('work')[1])['env']['HOST_PORTS'], '5432, 8080')
         self.profile('work')
         self.assertEqual(self.final_run(self.run_box('work')[1])['env']['HOST_PORTS'], '')
+
+    def test_blocked_docker_ports_are_validated(self):
+        self.profile('work', BLOCKED_DOCKER_PORTS='7890,x')
+        result, calls = self.run_box('work')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('BLOCKED_DOCKER_PORTS', result.stderr)
+        self.assertIsNone(self.final_run(calls))
+        self.profile('work', BLOCKED_DOCKER_PORTS='7890,1080')
+        self.assertEqual(self.final_run(self.run_box('work')[1])['env']['BLOCKED_DOCKER_PORTS'], '7890,1080')
 
     def test_blocked_domains_default_per_agent_and_override(self):
         agy_default = 'play.googleapis.com,sentry.io'
