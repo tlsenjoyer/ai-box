@@ -150,6 +150,37 @@ class Checks(unittest.TestCase):
         self.assertFalse(any(line.split('=')[0].lower().endswith('_proxy') or
                              line.lower().startswith('anthropic_base_url=') for line in result.splitlines()))
 
+    def test_omarchy_skill_link_follows_the_mount(self):
+        with tempfile.TemporaryDirectory() as raw:
+            home, skills = Path(raw) / 'home', Path(raw) / 'skills'
+            links = [home / d / 'skills' / 'omarchy' for d in ('.agents', '.claude')]
+            home.mkdir()
+
+            def start():
+                subprocess.run([str(ROOT / 'agent-entrypoint.sh'), 'true'], check=True,
+                               env={**os.environ, 'HOME': str(home), 'AI_BOX_SKILLS_DIR': str(skills)})
+
+            start()
+            self.assertEqual(list(home.glob('.*/skills')), [])
+            (skills / 'omarchy').mkdir(parents=True)
+            (skills / 'omarchy' / 'SKILL.md').write_text('host skill')
+            for _ in range(2):
+                start()
+                for link in links:
+                    self.assertEqual((link / 'SKILL.md').read_text(), 'host skill')
+            (skills / 'omarchy').rename(skills / 'gone')
+            start()
+            self.assertFalse(any(link.is_symlink() for link in links))
+            # A skill the user installed under this name survives both states.
+            links[0].mkdir()
+            links[1].symlink_to('../../elsewhere')
+            for state in ('gone', 'omarchy'):
+                if state == 'omarchy':
+                    (skills / 'gone').rename(skills / 'omarchy')
+                start()
+                self.assertFalse(links[0].is_symlink())
+                self.assertEqual(os.readlink(links[1]), '../../elsewhere')
+
     def test_custom_locale_on_demand_via_locpath(self):
         with tempfile.TemporaryDirectory() as raw:
             env = {**os.environ, 'HOME': raw, 'LANG': 'nl_NL.UTF-8', 'LC_ALL': 'nl_NL.UTF-8'}

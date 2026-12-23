@@ -142,6 +142,7 @@ elif sys.argv[1:2] == ['rename-window'] and sys.argv[-1] == os.environ.get('FAKE
                 'CALLS': str(self.calls), 'EDITOR': str(self.bin / 'editor'), 'VISUAL': '',
                 'FAKE_DOH': '', 'TMUX': '', 'TMUX_PANE': '',
                 'DISPLAY': '', 'XAUTHORITY': '', 'AI_BOX_X11_DIR': str(self.tmp / 'x11'),
+                'AI_BOX_OMARCHY_SKILL': str(self.tmp / 'no-omarchy'),
                 'SSH_AUTH_SOCK': '', 'FAKE_IDENTITY_AGENT': '', 'TERM': '', 'COLORTERM': '', 'TERM_PROGRAM': '',
                 'TERM_PROGRAM_VERSION': '', 'WT_SESSION': '', 'VTE_VERSION': '', **extra}
 
@@ -542,6 +543,21 @@ elif sys.argv[1:2] == ['rename-window'] and sys.argv[-1] == os.environ.get('FAKE
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn('MOUNTS', result.stderr)
                 self.assertIsNone(self.final_run(calls))
+
+    def test_omarchy_skill_is_mounted_read_only_when_the_host_has_it(self):
+        self.profile('work', MOUNTS='')
+        skill = self.tmp / 'omarchy'
+        for present in (False, True):
+            with self.subTest(present=present):
+                if present:
+                    skill.mkdir()
+                    (skill / 'SKILL.md').write_text('skill')
+                result, calls = self.run_box('work', AI_BOX_OMARCHY_SKILL=str(skill))
+                self.assertEqual(result.returncode, 37, result.stderr)
+                expected = [f'{self.cwd}:{self.cwd}']
+                if present:
+                    expected.append(f'{skill}:/run/ai-box-skills/omarchy:ro')
+                self.assertEqual(self.run_mounts(self.final_run(calls)), expected)
 
     def test_removed_mount_settings_are_refused(self):
         for key in ('PROJECTS_DIR', 'HOST_SSH_DIR'):

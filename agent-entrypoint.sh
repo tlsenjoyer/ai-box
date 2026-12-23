@@ -14,6 +14,19 @@ fi
 if [[ -d /run/session-import ]]; then
     python3 /usr/local/lib/ai-box/session-import.py --install /run/session-import
 fi
+# The home volume outlives this container, so link the host's Omarchy skill when it is mounted and drop our old
+# link when it is not. A skill the user installed under the same name stays. Parallel sessions may race here.
+omarchy_skill="${AI_BOX_SKILLS_DIR:-/run/ai-box-skills}/omarchy"
+for skills in "${HOME:-/tmp}/.agents/skills" "${HOME:-/tmp}/.claude/skills"; do
+    link="$skills/omarchy"
+    if [[ -d "$omarchy_skill" ]]; then
+        if [[ ! -e "$link" && ! -L "$link" ]]; then
+            { mkdir -p "$skills" && ln -sT "$omarchy_skill" "$link"; } 2>/dev/null || true
+        fi
+    elif [[ -L "$link" && "$(readlink "$link")" == "$omarchy_skill" ]]; then
+        rm -f "$link"
+    fi
+done
 # Background helpers get no stdout: otherwise a caller reading this script's output waits for them forever.
 if [[ -d /run/ai-box-host/orca-paste ]]; then
     python3 /usr/local/lib/ai-box/host-bridge.py --sync-paste-once || true
