@@ -3,8 +3,9 @@
 
 `relay` runs inside the gateway: it accepts connections on one service port, reads the two-byte target
 port and connects to 127.0.0.1:<port> of the namespace. `bridge` runs on the host for the length of a
-session: about once a second it lists the namespace's listening sockets and keeps one 127.0.0.1 listener
-on the host per port, delivering connections through the relay. A busy host port is retried later."""
+session: it keeps one 127.0.0.1 listener on the host per listening port of the namespace, delivering
+connections through the relay. About once a second it reads the namespace's socket table from /proc and
+asks Docker for details only when that changed. A busy host port is retried later."""
 import argparse
 import asyncio
 import ctypes
@@ -36,6 +37,21 @@ def listening_ports(ss_output):
         if address in FORWARDABLE_ADDRESSES and port.isascii() and port.isdigit():
             ports.add(int(port))
     return ports - SERVICE_PORTS
+
+
+def listening_sockets(pid):
+    """Address and inode of each listening TCP socket in the network namespace of a host process.
+
+    Good only for noticing changes: unlike `ss`, /proc does not show which device a socket is bound to."""
+    sockets = set()
+    for table in ('tcp', 'tcp6'):
+        with open(f'/proc/{pid}/net/{table}') as stream:
+            next(stream, None)
+            for line in stream:
+                fields = line.split()
+                if fields[3] == '0A':  # TCP_LISTEN
+                    sockets.add((table, fields[1], fields[9]))
+    return sockets
 
 
 async def pipe(reader, writer):
@@ -94,6 +110,10 @@ class Bridge:
         self.waiting = {}  # port -> reason
         self.error = None
         self.gateway_ip = None
+        self.gateway_pid = None  # on this host; None while /proc cannot be used
+        self.seen = None  # listening_sockets() at the last successful `ss`
+        self.wanted = set()
+        self.written = None
         self._lock_fd = None
 
     def try_acquire_lock(self):
@@ -117,9 +137,12 @@ class Bridge:
             raise OSError(result.stderr.strip() or f'docker {args[0]} failed')
         return result.stdout
 
-    def write_state(self):
-        data = {'pid': os.getpid(), 'container': self.container, 'forwarded': sorted(self.listeners),
+    def state(self):
+        return {'pid': os.getpid(), 'container': self.container, 'forwarded': sorted(self.listeners),
                 'waiting': sorted(self.waiting), 'error': self.error}
+
+    def write_state(self):
+        data = self.state()
         self.state_path.parent.mkdir(parents=True, exist_ok=True)
         fd, temporary = tempfile.mkstemp(prefix=f'.{self.state_path.name}.', suffix='.tmp',
                                          dir=self.state_path.parent)
@@ -127,6 +150,7 @@ class Bridge:
             with os.fdopen(fd, 'w') as stream:
                 json.dump(data, stream)
             os.replace(temporary, self.state_path)
+            self.written = data
         except BaseException:
             try:
                 os.unlink(temporary)
@@ -152,6 +176,26 @@ class Bridge:
         except OSError as error:
             self.waiting[port] = error.strerror or 'cannot listen'
 
+    def find_gateway_pid(self):
+        """The gateway's main process, if it is visible here: with Docker Desktop it runs in another VM."""
+        try:
+            pid, container_id = self.docker('inspect', '-f', '{{.State.Pid}} {{.Id}}', self.container).split()
+            if container_id in Path(f'/proc/{int(pid)}/cgroup').read_text():
+                return int(pid)
+        except (OSError, ValueError):
+            pass
+        return None
+
+    def sockets(self):
+        """listening_sockets() of the gateway, or None if /proc cannot tell."""
+        if self.gateway_pid is None:
+            return None
+        try:
+            return listening_sockets(self.gateway_pid)
+        except (OSError, IndexError):
+            self.gateway_pid = None  # the gateway stopped or restarted
+            return None
+
     async def poll(self):
         loop = asyncio.get_running_loop()
         if self.gateway_ip is None:
@@ -160,8 +204,17 @@ class Bridge:
             if not self.gateway_ip:
                 self.gateway_ip = None
                 raise OSError('gateway has no address yet')
-        wanted = listening_ports(await loop.run_in_executor(None, self.docker, 'exec', self.container,
-                                                            'ss', '-H', '-ltn')) - self.skip
+            self.gateway_pid = await loop.run_in_executor(None, self.find_gateway_pid)
+        had_pid = self.gateway_pid is not None
+        sockets = self.sockets()  # read before `ss`, so a later change is noticed next time
+        if sockets is None or sockets != self.seen:
+            self.seen = None
+            self.wanted = listening_ports(await loop.run_in_executor(
+                None, self.docker, 'exec', self.container, 'ss', '-H', '-ltn')) - self.skip
+            self.seen = sockets
+            if had_pid and self.gateway_pid is None:
+                self.gateway_pid = await loop.run_in_executor(None, self.find_gateway_pid)
+        wanted = self.wanted
         for port in set(self.listeners) - wanted:
             self.listeners.pop(port).close()
         for port in set(self.waiting) - wanted:
@@ -180,7 +233,8 @@ class Bridge:
                 except (OSError, subprocess.SubprocessError) as error:
                     self.error = str(error)
                 try:
-                    self.write_state()
+                    if self.state() != self.written:
+                        self.write_state()
                 except OSError:
                     pass
             await asyncio.sleep(POLL_SECONDS)

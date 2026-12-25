@@ -342,6 +342,19 @@ class PortForwarding(unittest.TestCase):
         eventually(lambda: gw.ask(control) == b'hello\nbye', what='control Docker port')
         self.assertEqual(gw.ask(port), b'own\nbye')
 
+    def test_idle_bridge_leaves_docker_alone(self):
+        gw = self.gateway()
+        port = free_port()
+        gw.serve('127.0.0.1', port)
+        gw.start_bridge()
+        eventually(lambda: port in gw.forwards()['forwarded'], what='forward')
+        time.sleep(1.5)
+        start = time.time()
+        time.sleep(4)
+        events = docker('events', '--since', f'{start:.3f}', '--until', f'{time.time():.3f}',
+                        '--filter', f'container={gw.name}', '--format', '{{.Action}}').stdout.splitlines()
+        self.assertEqual([event for event in events if ' ss ' in event], [])
+
     def test_relay_refuses_service_ports(self):
         gw = self.gateway()
         for service in (53, RELAY_PORT):

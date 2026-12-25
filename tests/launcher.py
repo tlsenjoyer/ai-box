@@ -17,6 +17,7 @@ import tempfile
 import threading
 import time
 import unittest
+import unittest.mock
 
 ROOT = Path(__file__).resolve().parents[1]
 WATCH = ['WORKSPACE_DIR', 'SOCKS5_RESOLVED_IP', 'BOX_HOSTNAME', 'GIT_AUTHOR_NAME',
@@ -975,6 +976,29 @@ elif sys.argv[1:2] == ['rename-window'] and sys.argv[-1] == os.environ.get('FAKE
         bridge.docker = lambda *args: '172.18.0.2\n' if args[0] == 'inspect' else 'LISTEN 0 5 127.0.0.1:8765 0.0.0.0:*\n'
         asyncio.run(bridge.poll())
         self.assertEqual((bridge.listeners, bridge.waiting), ({}, {}))
+
+    def test_port_bridge_asks_docker_only_when_sockets_change(self):
+        if str(ROOT) not in sys.path:
+            sys.path.insert(0, str(ROOT))
+        import asyncio
+        import portfwd
+        execs, tables = [], [{'a'}, {'a'}, {'a', 'b'}, {'a', 'b'}, OSError('gone'), {'c'}, {'c'}]
+        bridge = portfwd.Bridge('gw', self.state / 'changes.json')
+        bridge.docker = lambda *args: '172.18.0.2' if args[0] == 'inspect' else execs.append(args) or ''
+        bridge.find_gateway_pid = lambda: 1
+
+        def table(pid):
+            value = tables.pop(0)
+            if isinstance(value, Exception):
+                raise value
+            return value
+
+        counts = []
+        with unittest.mock.patch.object(portfwd, 'listening_sockets', table):
+            while tables:
+                asyncio.run(bridge.poll())
+                counts.append(len(execs))
+        self.assertEqual(counts, [1, 1, 2, 2, 3, 4, 4])
 
     def test_concurrent_port_bridges_do_not_race_or_clobber_state(self):
         if str(ROOT) not in sys.path:

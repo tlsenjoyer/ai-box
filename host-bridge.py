@@ -21,6 +21,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.parse
 import uuid
 
 TOOLS = {'connect', 'ping', 'orca', 'clipboard', 'mcp', 'docker-ports', 'docker-port'}
@@ -63,7 +64,9 @@ CHILDREN = set()
 MCP_NAME = re.compile(r'[a-z0-9][a-z0-9_-]{0,63}')
 RESERVED_PORTS = {53, 17080}  # the profile's resolver and port-forwarding relay
 DOCKER_SOCKET = os.environ.get('AI_BOX_DOCKER_SOCKET', '/var/run/docker.sock')
-DOCKER_POLL_SECONDS = 0.5
+DOCKER_RETRY_SECONDS = 2  # while the Docker daemon is unavailable
+DOCKER_SETTLE_SECONDS = 1  # list again this long after an event, in case the first list was early
+DOCKER_REFRESH_SECONDS = 60  # and this often without any event
 
 
 def host_mcp_path(environ=os.environ):
@@ -458,21 +461,63 @@ def docker_ports():
             and entry.get('IP', '') in ('', '0.0.0.0', '127.0.0.1')} - RESERVED_PORTS - blocked
 
 
+def docker_events():
+    """A socket that becomes readable when a container starts or stops, or when Docker goes away."""
+    connection = DockerConnection()
+    try:
+        filters = json.dumps({'type': ['container'], 'event': ['start', 'die']})
+        connection.request('GET', '/events?' + urllib.parse.urlencode({'filters': filters}))
+        events = connection.sock.dup()  # the HTTP objects close theirs
+        try:
+            response = connection.getresponse()
+            if response.status != 200:
+                raise OSError(f'Docker API answered {response.status}')
+        except BaseException:
+            events.close()
+            raise
+        return events
+    except http.client.HTTPException as error:
+        raise OSError('Docker API failed') from error
+    finally:
+        connection.close()
+
+
 def stream_docker_ports(conn, args):
     """Send the list of reachable Docker ports, one line per change, until the caller disconnects."""
     if args:
         raise ValueError('docker-ports takes no arguments')
-    sent = None
-    while True:
-        try:
-            ports = docker_ports()
-        except (OSError, ValueError):
-            ports = sent  # a restarting Docker daemon must not close the listeners
-        if ports is not None and ports != sent:
-            frame(conn, b'O', (' '.join(map(str, sorted(ports))) + '\n').encode())
-            sent = ports
-        if select.select([conn], [], [], DOCKER_POLL_SECONDS)[0]:
-            return
+    sent = events = None
+    timeout = DOCKER_SETTLE_SECONDS
+    try:
+        while True:
+            try:
+                if events is None:
+                    events = docker_events()  # before listing, so no change is missed in between
+                ports = docker_ports()
+            except (OSError, ValueError):
+                ports = sent  # a restarting Docker daemon must not close the listeners
+                timeout = DOCKER_RETRY_SECONDS
+            if ports is not None and ports != sent:
+                frame(conn, b'O', (' '.join(map(str, sorted(ports))) + '\n').encode())
+                sent = ports
+            ready = select.select([conn, *([events] if events else [])], [], [], timeout)[0]
+            if conn in ready:
+                return
+            timeout = DOCKER_REFRESH_SECONDS
+            if ready:
+                timeout = DOCKER_SETTLE_SECONDS
+                try:
+                    alive = events.recv(65536)  # what happened does not matter: the list is read again
+                except OSError:
+                    alive = b''
+                if not alive:
+                    events.close()
+                    events = None
+                    if select.select([conn], [], [], DOCKER_RETRY_SECONDS)[0]:
+                        return
+    finally:
+        if events:
+            events.close()
 
 
 def connect_docker_port(conn, args):
