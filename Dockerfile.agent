@@ -60,7 +60,7 @@ RUN test "$(uname -m)" = x86_64 \
     && rm -f /tmp/pup.zip /tmp/pup \
     && pup --version | grep -Fq "$PUP_VERSION"
 RUN --mount=type=cache,target=/root/.npm \
-    npm install -g --no-audit --no-fund @ast-grep/cli pnpm
+    npm install -g --no-audit --no-fund @ast-grep/cli pnpm @playwright/cli
 ARG HOST_UID=1000
 ARG HOST_GID=1000
 RUN test "$HOST_UID" -gt 0 && test "$HOST_UID" -ne 65532 && test "$HOST_GID" -gt 0 \
@@ -118,6 +118,8 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,target=/var/lib/apt,sharing=locked \
     --mount=type=cache,target=/root/.npm \
     npx -y "playwright@${PLAYWRIGHT_DEPS_VERSION}" install-deps chromium
+# No system Google Chrome in this image: default playwright-cli to Playwright's Chromium in ~/.cache/ms-playwright.
+ENV PLAYWRIGHT_MCP_BROWSER=chromium
 RUN printf 'Host *\n    ProxyCommand /usr/local/bin/host-connect %%h %%p\n' > /etc/ssh/ssh_config.d/ai-box.conf
 COPY session-import.py /usr/local/lib/ai-box/session-import.py
 COPY host-bridge.py /usr/local/lib/ai-box/host-bridge.py
