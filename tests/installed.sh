@@ -58,6 +58,10 @@ yq --version >/dev/null
 htmlq --version >/dev/null
 gitleaks version >/dev/null
 pup --version >/dev/null
+# Pre-created .cache/ms-playwright prevents Docker from creating .cache as root:root on fresh volumes.
+test -d /home/agent/.cache && test -w /home/agent/.cache
+test -d /home/agent/.cache/ms-playwright && test -w /home/agent/.cache/ms-playwright
+test "$(uv run --no-project --offline python3 -c 'print("uv-ok")')" = uv-ok
 # Antigravity CLI: pinned release outside the home volume, no self-update, file token storage.
 agy_path=$(command -v agy)
 [[ "$(readlink -f "$agy_path")" == /opt/agy/* ]]
