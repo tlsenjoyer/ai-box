@@ -51,7 +51,7 @@ mise use java@temurin-21
 Команда `orca` в контейнере вызывает Orca хоста через мост:
 
 - **WSL**: Orca, установленную в Windows (`orca.exe`). Если установок несколько, перед запуском задайте `AI_BOX_ORCA` с Linux-путём к нужному `orca.exe`.
-- **Linux** (например, Omarchy): CLI Orca, который на Linux называется `orca-ide` (имя `orca` там обычно занято экранным диктором GNOME). Мост ищет его в `PATH`, в `~/.local/bin` и в `/opt/{Orca,orca-ide,orca}/resources/bin`. Если CLI не установлен, установите его из Orca или задайте `AI_BOX_ORCA`.
+- **Linux** (например, Omarchy): CLI Orca, который на Linux называется `orca-ide` (имя `orca` там обычно занято экранным диктором GNOME). Мост ищет его в `PATH`, в `~/.local/bin` и в `/opt/{Orca,orca-ide,orca}/resources/bin`. Если CLI не установлен, установите его из Orca или задайте `AI_BOX_ORCA`. Под Hyprland добавьте в `~/.config/hypr/hyprland.lua` правило `o.window("^(orca|orca-ide)$", { render_unfocused = true })`, иначе при переключении на другой рабочий стол compositor перестаёт слать кадры окну Orca и `orca screenshot` падает по таймауту CDP (`the browser page did not draw a frame`).
 
 Новый проект сначала зарегистрируйте: `orca repo add --path /home/user/dev/проект`.
 
