@@ -19,9 +19,11 @@ mise use java@temurin-21
 
 **Цвета терминала.** При интерактивном запуске `ai-box` передаёт в контейнер `TERM`, `COLORTERM`, `TERM_PROGRAM`, `TERM_PROGRAM_VERSION`, `WT_SESSION` и `VTE_VERSION` хоста. Без них Docker ставит `TERM=xterm`, агенты переходят на 16 цветов, и, например, маскот Claude Code становится базовым зелёным цветом терминала. Если для `TERM` хоста в образе нет terminfo, entrypoint заменяет его на `xterm-256color`.
 
-## Скилл Omarchy
+## Скиллы хоста и Omarchy
 
-Если на хосте есть `/usr/share/omarchy/default/agents/skills/omarchy`, `ai-box` подключает этот каталог только для чтения, даже при пустом `MOUNTS`. Entrypoint добавляет ссылки на него в `~/.agents/skills` и `~/.claude/skills` профиля, поэтому скилл видят оба агента. Он обновляется вместе с Omarchy. Свой скилл с именем `omarchy` entrypoint не трогает. Скилл описывает хост, а не контейнер: команды из него агент выполняет через `ssh ai-box-host`.
+Если на хосте есть `~/.agents/skills`, `ai-box` подключает этот каталог только для чтения в `/run/ai-box-skills/host`, даже при пустом `MOUNTS`. При каждом запуске entrypoint добавляет ссылки на все доступные скиллы (с читаемым `SKILL.md`) в `~/.agents/skills` и `~/.claude/skills` профиля и удаляет устаревшие ссылки, созданные им ранее. Битые ссылки на хостовые пути (не подключённые в контейнер) пропускаются, а скиллы, уже установленные в самом профиле под тем же именем, не перезаписываются. Так все профили Claude Code и Antigravity CLI получают один и тот же набор скиллов с хоста.
+
+Если на хосте есть `/usr/share/omarchy/default/agents/skills/omarchy`, `ai-box` отдельно подключает этот каталог только для чтения в `/run/ai-box-skills/omarchy`, и entrypoint связывает его как `omarchy` в `~/.agents/skills` и `~/.claude/skills` профиля (с приоритетом над битой ссылкой из `~/.agents/skills` хоста). Он обновляется вместе с Omarchy. Свой скилл с именем `omarchy` entrypoint не трогает. Скилл описывает хост, а не контейнер: команды из него агент выполняет через `ssh ai-box-host`.
 
 ## Системные пакеты
 

@@ -218,6 +218,50 @@ class Checks(unittest.TestCase):
                 self.assertFalse(links[0].is_symlink())
                 self.assertEqual(os.readlink(links[1]), '../../elsewhere')
 
+    def test_host_skills_links_follow_the_mount(self):
+        with tempfile.TemporaryDirectory() as raw:
+            home, skills = Path(raw) / 'home', Path(raw) / 'skills'
+            host = skills / 'host'
+            home.mkdir()
+            (host / 'to-tickets').mkdir(parents=True)
+            (host / 'to-tickets' / 'SKILL.md').write_text('tickets skill')
+            (host / 'retro').mkdir(parents=True)
+            (host / 'retro' / 'SKILL.md').write_text('retro skill')
+            (host / 'broken-link').symlink_to('/nonexistent/host/only')
+            (host / 'not-a-skill').mkdir()
+            (host / 'README.md').write_text('ignore me')
+            (skills / 'omarchy').mkdir(parents=True)
+            (skills / 'omarchy' / 'SKILL.md').write_text('mounted omarchy')
+            (host / 'omarchy').symlink_to('/nonexistent/omarchy')
+            # A profile-local skill under the same name is preserved.
+            local_retro = home / '.agents' / 'skills' / 'retro'
+            local_retro.mkdir(parents=True)
+            (local_retro / 'SKILL.md').write_text('local retro')
+
+            def start():
+                run_entrypoint('true', env={**os.environ, 'HOME': str(home), 'AI_BOX_SKILLS_DIR': str(skills)})
+
+            start()
+            for d in ('.agents', '.claude'):
+                root = home / d / 'skills'
+                self.assertEqual((root / 'to-tickets' / 'SKILL.md').read_text(), 'tickets skill')
+                self.assertEqual((root / 'omarchy' / 'SKILL.md').read_text(), 'mounted omarchy')
+                self.assertFalse((root / 'broken-link').exists() or (root / 'broken-link').is_symlink())
+                self.assertFalse((root / 'not-a-skill').exists())
+                self.assertFalse((root / 'README.md').exists())
+            self.assertFalse(local_retro.is_symlink())
+            self.assertEqual((local_retro / 'SKILL.md').read_text(), 'local retro')
+            self.assertEqual((home / '.claude' / 'skills' / 'retro' / 'SKILL.md').read_text(), 'retro skill')
+
+            # Removing a skill from host cleans up only the managed symlinks we created.
+            (host / 'to-tickets').rename(host / '.removed-to-tickets')
+            (host / 'retro').rename(host / '.removed-retro')
+            start()
+            for d in ('.agents', '.claude'):
+                self.assertFalse((home / d / 'skills' / 'to-tickets').is_symlink())
+            self.assertFalse((home / '.claude' / 'skills' / 'retro').is_symlink())
+            self.assertEqual((local_retro / 'SKILL.md').read_text(), 'local retro')
+
     def test_custom_locale_on_demand_via_locpath(self):
         with tempfile.TemporaryDirectory() as raw:
             env = {**os.environ, 'HOME': raw, 'LANG': 'nl_NL.UTF-8', 'LC_ALL': 'nl_NL.UTF-8'}

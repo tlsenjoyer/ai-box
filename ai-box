@@ -66,6 +66,18 @@ def omarchy_skill_args(env):
     return ['-v', f'{skill}:/run/ai-box-skills/omarchy:ro']
 
 
+def host_skills_args(env):
+    """Return Compose run args to share the host's ~/.agents/skills; agent-entrypoint.sh links them into the home."""
+    if 'AI_BOX_HOST_SKILLS' in env:
+        skills = env['AI_BOX_HOST_SKILLS']
+    else:
+        home = env.get('HOME') or str(Path.home())
+        skills = os.path.join(home, '.agents', 'skills')
+    if not skills or not os.path.isdir(skills):
+        return []
+    return ['-v', f'{skills}:/run/ai-box-skills/host:ro']
+
+
 def x11_clipboard_args(env):
     """Return Compose run args to forward a local X11/WSLg clipboard socket when present."""
     display = env.get('DISPLAY', '').strip()
@@ -973,7 +985,7 @@ def launch(name, rest, force_build=False, verbose=False, diagnostics=None, shell
                 continue
             seen_targets.add(target_key)
             mount_args.extend(['-v', f'{host_path}:{container_path}:{mode}'])
-        skill_args = omarchy_skill_args(os.environ)
+        skill_args = omarchy_skill_args(os.environ) + host_skills_args(os.environ)
         clipboard_args = x11_clipboard_args(os.environ)
         agent_socket_args = ssh_agent_args(os.environ, [m for m in mounts if os.path.exists(m[0])])
         run_flags = terminal_args(os.environ) if interactive else ['-T']

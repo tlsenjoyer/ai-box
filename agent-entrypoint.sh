@@ -14,19 +14,39 @@ fi
 if [[ -d /run/session-import ]]; then
     python3 /usr/local/lib/ai-box/session-import.py --install /run/session-import
 fi
-# The home volume outlives this container, so link the host's Omarchy skill when it is mounted and drop our old
-# link when it is not. A skill the user installed under the same name stays. Parallel sessions may race here.
-omarchy_skill="${AI_BOX_SKILLS_DIR:-/run/ai-box-skills}/omarchy"
-for skills in "${HOME:-/tmp}/.agents/skills" "${HOME:-/tmp}/.claude/skills"; do
-    link="$skills/omarchy"
-    if [[ -d "$omarchy_skill" ]]; then
+# The home volume outlives this container, so link mounted host skills (Omarchy and ~/.agents/skills) into both
+# ~/.agents/skills and ~/.claude/skills, and drop stale links we created when their target disappears. Any skill
+# already installed in the profile under the same name stays. Parallel sessions may race here.
+skills_root="${AI_BOX_SKILLS_DIR:-/run/ai-box-skills}"
+skills_root="${skills_root%/}"
+link_managed_skill() {
+    local name="$1" src="$2" skills link
+    for skills in "${HOME:-/tmp}/.agents/skills" "${HOME:-/tmp}/.claude/skills"; do
+        link="$skills/$name"
         if [[ ! -e "$link" && ! -L "$link" ]]; then
-            { mkdir -p "$skills" && ln -sT "$omarchy_skill" "$link"; } 2>/dev/null || true
+            { mkdir -p "$skills" && ln -sT "$src" "$link"; } 2>/dev/null || true
         fi
-    elif [[ -L "$link" && "$(readlink "$link")" == "$omarchy_skill" ]]; then
-        rm -f "$link"
-    fi
+    done
+}
+for skills in "${HOME:-/tmp}/.agents/skills" "${HOME:-/tmp}/.claude/skills"; do
+    [[ -d "$skills" ]] || continue
+    for link in "$skills"/*; do
+        [[ -L "$link" ]] || continue
+        target="$(readlink "$link" 2>/dev/null || true)"
+        if [[ "$target" == "$skills_root/"* && ! -f "$target/SKILL.md" ]]; then
+            rm -f "$link" 2>/dev/null || true
+        fi
+    done
 done
+if [[ -f "$skills_root/omarchy/SKILL.md" ]]; then
+    link_managed_skill omarchy "$skills_root/omarchy"
+fi
+if [[ -d "$skills_root/host" ]]; then
+    for src in "$skills_root/host"/*; do
+        [[ -f "$src/SKILL.md" ]] || continue
+        link_managed_skill "$(basename "$src")" "$src"
+    done
+fi
 # Background helpers get no stdout: otherwise a caller reading this script's output waits for them forever.
 if [[ -d /run/ai-box-host/orca-paste ]]; then
     python3 /usr/local/lib/ai-box/host-bridge.py --sync-paste-once || true
