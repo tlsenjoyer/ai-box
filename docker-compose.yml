@@ -20,6 +20,7 @@ services:
       HOST_PORTS: ${HOST_PORTS:-}
       BLOCKED_DOMAINS: ${BLOCKED_DOMAINS:-}
       EXPECTED_EXIT_COUNTRY: ${EXPECTED_EXIT_COUNTRY:-}
+      EXPECTED_TZ: ${EXPECTED_TZ:-}
       SOCKS5_PROXY: ${SOCKS5_PROXY:-}
       SOCKS5_RESOLVED_IP: ${SOCKS5_RESOLVED_IP:-}
       SOCKS5_HOST: ${SOCKS5_HOST:-}
@@ -41,11 +42,11 @@ services:
       net.ipv6.conf.all.disable_ipv6: 1
       net.ipv6.conf.default.disable_ipv6: 1
     healthcheck:
-      test: [CMD-SHELL, 'kill -0 $$(cat /run/mihomo.pid) $$(cat /run/dns.pid) $$(cat /run/relay.pid) && dig +time=2 +tries=1 @127.0.0.1 api.anthropic.com A | grep -q "status: NOERROR"']
+      test: [CMD-SHELL, 'kill -0 $$(cat /run/mihomo.pid) $$(cat /run/dns.pid) $$(cat /run/relay.pid) && nft get element inet ai_guard country_allowed { tcp } && dig +time=2 +tries=1 @127.0.0.1 api.anthropic.com A | grep -q "status: NOERROR"']
       interval: 10s
       timeout: 5s
       retries: 3
-      start_period: 10s
+      start_period: 45s
   agent:
     image: ai-box-agent
     build:
@@ -68,6 +69,10 @@ services:
       LC_ALL: ${BOX_LOCALE:?Start using ai-box}
       TZ: ${TZ:?Start using ai-box}
       CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1'
+      DISABLE_GROWTHBOOK: '1'
+      DO_NOT_TRACK: '1'
+      CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY: '1'
+      CLAUDE_CODE_DISABLE_FEEDBACK_COMMAND: '1'
       DISABLE_TELEMETRY: '1'
       DISABLE_ERROR_REPORTING: '1'
       GIT_AUTHOR_NAME: ${GIT_AUTHOR_NAME:-}

@@ -53,4 +53,18 @@ import json,sys
 rules=json.load(sys.stdin)["nftables"]
 assert any(any("drop" in e for e in r.get("rule",{}).get("expr",[])) and any(e.get("counter",{}).get("packets",0)>0 for e in r.get("rule",{}).get("expr",[])) for r in rules)
 '
+ip link add tun0 type dummy
+ip link set tun0 up
+ip route add 8.8.8.8/32 dev tun0 src "$(ip -4 -o addr show eth0 | awk '{split($4,a,"/");print a[1]}')"
+timeout 4 tcpdump -Z root -p -n -l -i tun0 -Q out 'tcp dst port 443' >/tmp/tun-capture 2>/tmp/tun-stats &
+capture_pid=$!
+sleep 1
+for uid in 1000 65532; do
+    port=3900
+    [[ $uid != 65532 ]] || port=65432
+    setpriv --reuid="$uid" --regid="$uid" --clear-groups curl --noproxy '*' -s --local-port "$port" --max-time 1 https://8.8.8.8/ || true
+done
+wait "$capture_pid" || test "$?" = 124
+grep -q '\.65432 >' /tmp/tun-capture
+! grep -q '\.3900 >' /tmp/tun-capture || exit 1
 echo 'PASS: positive-control SYN observed; nft install/reapply, direct TCP/UDP and Docker DNS blocked; captured=0; capture drops=0; firewall drop counter increased'

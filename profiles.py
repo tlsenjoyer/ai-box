@@ -10,6 +10,7 @@ import re
 import sys
 import tempfile
 from pathlib import Path
+from timezone_guard import validate_tz
 
 # Clearcut logging endpoint (play.googleapis.com/log) and the Sentry zone linked into the binary.
 AGY_BLOCKED_DOMAINS = 'play.googleapis.com,sentry.io'
@@ -45,7 +46,7 @@ def settings(name='NAME'):
         Setting('PROXY_SUBSCRIPTION', 'Selected intermediate proxy catalog source.'),
         Setting('PROXY_NODE', 'Selected intermediate proxy node name.'),
         Setting('EXPECTED_EXIT_COUNTRY', 'ISO 3166-1 alpha-2 exit country; empty disables the check.', default=''),
-        Setting('TZ', 'Time zone of this profile.', default='Europe/Amsterdam'),
+        Setting('TZ', 'Exit IP time zone. Leave empty to detect and confirm on first interactive launch.', default=''),
         Setting('BOX_LOCALE', 'Locale of this profile.', default='en_US.UTF-8'),
         Setting('BOX_HOSTNAME', 'Hostname. By default desktop-XXXXXXX is generated once and kept.', default=''),
         Setting('ALLOW_SHARED_PROXY', '1 allows the same SOCKS5 as another profile of the same agent.', default='0'),
@@ -279,11 +280,30 @@ def write_private_json(path, payload, *, parents=2, prefix='.tmp-'):
     for _ in range(parents):
         parent.chmod(0o700)
         parent = parent.parent
+    return write_private(path, json.dumps(payload, ensure_ascii=False, separators=(',', ':')), prefix)
+
+
+def set_env_value(path, key, value):
+    text = path.read_bytes().decode()
+    lines = text.splitlines(keepends=True)
+    for prefix in (r'(?:export\s+)?', r'#\s*'):
+        indices = [i for i, line in enumerate(lines) if re.match(rf'\s*{prefix}{re.escape(key)}\s*=', line)]
+        if indices:
+            lines[indices[-1]] = f'{key}={value}\n'
+            break
+    else:
+        if text and not text.endswith('\n'):
+            lines.append('\n')
+        lines.append(f'{key}={value}\n')
+    write_private(path, ''.join(lines))
+
+
+def write_private(path, text, prefix='.tmp-'):
     descriptor, temporary = tempfile.mkstemp(prefix=prefix, dir=path.parent)
     try:
         os.fchmod(descriptor, 0o600)
         with os.fdopen(descriptor, 'w') as stream:
-            json.dump(payload, stream, ensure_ascii=False, separators=(',', ':'))
+            stream.write(text)
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(temporary, path)

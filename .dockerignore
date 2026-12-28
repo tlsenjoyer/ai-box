@@ -7,6 +7,7 @@
 !gateway-config.py
 !unbound.conf
 !country-guard.py
+!timezone_guard.py
 !portfwd.py
 !mihomo-run.py
 !host-bridge.py

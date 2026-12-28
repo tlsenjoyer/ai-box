@@ -49,7 +49,9 @@ def test(directory):
     gateway = compose['services']['vpn-gateway']
     del gateway['build']
     gateway['stop_grace_period'] = '1s'
-    gateway['healthcheck'] = {'test': ['CMD-SHELL', 'ip link show tun0'], 'interval': '1s'}
+    gateway['volumes'].append(f'{ROOT}/tests/mock_geoip.sh:/usr/local/bin/curl:ro')
+    gateway['healthcheck'] = {'test': ['CMD-SHELL', 'nft get element inet ai_guard country_allowed { tcp }'],
+                              'interval': '1s'}
     compose['networks'] = {'default': {'external': True, 'name': network}}
     compose['services']['agent'] = {
         'image': image, 'network_mode': 'service:vpn-gateway', 'volumes': [f'{directory}:/session'],
@@ -71,7 +73,7 @@ def test(directory):
     new = proxy('new', relay, 'mihomo', '-f')
     profiles = directory / 'config' / 'ai-box' / 'profiles'
     profiles.mkdir(parents=True)
-    (profiles / 'work.env').write_text(f'AGENT=claude\nMOUNTS=\nCOMPOSE_PROJECT={network}\n'
+    (profiles / 'work.env').write_text(f'AGENT=claude\nTZ=Europe/Amsterdam\nMOUNTS=\nCOMPOSE_PROJECT={network}\n'
                                        f'SOCKS5_PROXY=socks5://test:test@{exit_ip}:1080\n')
     with http.server.HTTPServer(('127.0.0.1', 0), Handler) as server:
         threading.Thread(target=server.serve_forever, daemon=True).start()

@@ -5,6 +5,9 @@ umask 077
 source /usr/local/bin/ensure-locale.sh
 ensure_locale /tmp/locale
 python3 /usr/local/bin/country-guard.py --validate
+if [[ ${AI_BOX_DETECT_TZ:-} == 1 ]]; then
+    export AI_BOX_CHECK=1
+fi
 python3 /usr/local/bin/gateway-config.py
 read -r proxy_ip proxy_port proxy_proto < /run/proxy-address
 host_ports=$(cat /run/host-ports)
@@ -39,7 +42,7 @@ add rule inet ai_guard output ip daddr $docker_subnet counter drop
 add rule inet ai_guard output ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.0.0.0/24, 192.168.0.0/16, 198.18.0.0/15, 224.0.0.0/4, 240.0.0.0/4 } counter drop
 add rule inet ai_guard output tcp dport 53 counter drop
 # The country probe must traverse the same chain before the lease opens.
-add rule inet ai_guard output meta skuid 65532 oifname "tun0" ip daddr 1.1.1.1 tcp dport 443 accept
+add rule inet ai_guard output meta skuid 65532 oifname "tun0" tcp dport 443 accept
 add rule inet ai_guard output oifname "tun0" meta l4proto @country_allowed counter accept
 add rule inet ai_guard output oifname "tun0" meta l4proto tcp reject with tcp reset
 add rule inet ai_guard output counter drop
@@ -49,7 +52,7 @@ add rule inet ai_guard input iifname "eth0" ip saddr $router tcp dport $relay_po
 add rule inet ai_guard input iifname "eth0" ip saddr $router ct state established accept
 add rule inet ai_guard input iifname "lo" ip saddr 127.0.0.1 accept
 add rule inet ai_guard input iifname "eth0" ip saddr $proxy_ip $proxy_proto sport $proxy_port accept
-add rule inet ai_guard input iifname "tun0" ip saddr 1.1.1.1 tcp sport 443 accept
+add rule inet ai_guard input iifname "tun0" tcp sport 443 ct state established accept
 add rule inet ai_guard input iifname "tun0" meta l4proto @country_allowed accept
 add rule inet ai_guard input iifname "tun0" meta l4proto tcp reject with tcp reset
 add rule inet ai_guard input counter drop
@@ -92,19 +95,18 @@ printf '%s\n' "$mihomo_pid" > /run/mihomo.pid
 printf '%s\n' "$dns_pid" > /run/dns.pid
 if [[ ${AI_BOX_CHECK:-} == 1 ]]; then
     python3 /usr/local/bin/gateway-config.py --check
+    if [[ ${AI_BOX_DETECT_TZ:-} == 1 ]]; then
+        python3 /usr/local/bin/country-guard.py --detect-tz
+        exit 0
+    fi
     nft 'add element inet ai_guard country_allowed { tcp timeout 30s }'
     if ! dig +time=8 +tries=1 +short @127.0.0.1 api.anthropic.com A | grep -Eq '^[0-9]+(\.[0-9]+){3}$'; then
         echo 'DNS: failed'
         exit 1
     fi
     echo 'DNS: ok'
-    if [[ -n ${EXPECTED_EXIT_COUNTRY:-} ]]; then
-        if ! python3 /usr/local/bin/country-guard.py --check; then
-            echo 'Country: failed'
-            exit 1
-        fi
-        echo 'Country: ok'
-    fi
+    nft 'flush set inet ai_guard country_allowed'
+    python3 /usr/local/bin/country-guard.py --check-tz
     exit 0
 fi
 python3 /usr/local/bin/country-guard.py &

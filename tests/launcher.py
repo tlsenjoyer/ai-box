@@ -21,7 +21,7 @@ import unittest.mock
 
 ROOT = Path(__file__).resolve().parents[1]
 WATCH = ['WORKSPACE_DIR', 'SOCKS5_RESOLVED_IP', 'BOX_HOSTNAME', 'GIT_AUTHOR_NAME',
-         'GIT_AUTHOR_EMAIL', 'GIT_COMMITTER_NAME', 'GIT_COMMITTER_EMAIL', 'TZ', 'BOX_LOCALE',
+         'GIT_AUTHOR_EMAIL', 'GIT_COMMITTER_NAME', 'GIT_COMMITTER_EMAIL', 'TZ', 'EXPECTED_TZ', 'BOX_LOCALE',
          'BLOCKED_DOMAINS', 'HOST_PORTS', 'BLOCKED_DOCKER_PORTS', 'AGENT', 'EXPECTED_EXIT_COUNTRY',
          'PROFILE_PROXY_CONFIG', 'DOCKER_BUILDKIT', 'COMPOSE_DOCKER_CLI_BUILD', 'HOST_MCP_PORTS']
 FAKE_DOCKER = '''#!/usr/bin/env python3
@@ -41,6 +41,9 @@ if 'config' in argv and '--format' in argv:
     if os.environ.get('FAKE_PROXY'):
         env['SOCKS5_PROXY'] = os.environ['FAKE_PROXY']
     print(json.dumps({'services': {'vpn-gateway': {'environment': env, 'image': 'ai-box-vpn-gateway', 'build': {'context': '.', 'dockerfile': 'Dockerfile.gateway'}}, 'agent': {'image': 'ai-box-agent', 'build': {'context': '.', 'dockerfile': 'Dockerfile.agent', 'args': {'HOST_UID': os.environ.get('HOST_UID', '1000'), 'HOST_GID': os.environ.get('HOST_GID', '1000')}}}}}))
+if 'logs' in argv:
+    print('Timezone-Detail: configured=Europe/Amsterdam detected=America/Detroit country=US')
+    print('Timezone-Detail: password=secret')
 if 'up' in argv and os.environ.get('FAKE_UNHEALTHY'):
     sys.exit(1)
 if 'ps' in argv: print('gateway-id')
@@ -50,7 +53,11 @@ if 'image' in argv and 'inspect' in argv:
     print('sha256:fake-image')
 if 'run' in argv and 'vpn-gateway' in argv:
     print('password=secret https://provider.example/token', file=sys.stderr)
-    print(os.environ['FAKE_CHECK'])
+    if 'AI_BOX_DETECT_TZ=1' in argv:
+        print('Detected-Timezone: America/Detroit')
+        print('Detected-Country: US')
+    else:
+        print(os.environ['FAKE_CHECK'])
     sys.exit(0)
 if 'run' in argv:
     print(os.environ.get('FAKE_AGENT_OUTPUT', ''))
@@ -133,7 +140,7 @@ elif sys.argv[1:2] == ['rename-window'] and sys.argv[-1] == os.environ.get('FAKE
 
     def profile(self, name, agent='claude', proxy='socks5://u:p@203.0.113.1:1080', **extra):
         self.profiles.mkdir(parents=True, exist_ok=True)
-        values = {'AGENT': agent, 'SOCKS5_PROXY': f"'{proxy}'", **extra}
+        values = {'AGENT': agent, 'TZ': 'Europe/Amsterdam', 'SOCKS5_PROXY': f"'{proxy}'", **extra}
         values = {k: v for k, v in values.items() if v is not None}
         path = self.profiles / f'{name}.env'
         path.write_text(''.join(f'{k}={v}\n' for k, v in values.items()))
@@ -170,27 +177,64 @@ elif sys.argv[1:2] == ['rename-window'] and sys.argv[-1] == os.environ.get('FAKE
         result, calls = self.run_box('--check', 'work')
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(result.stdout.splitlines(), ['Configuration: failed', 'Intermediate: skipped',
-                         'SOCKS5: skipped', 'DNS: skipped', 'Country: skipped'])
+                         'SOCKS5: skipped', 'DNS: skipped', 'Country: skipped', 'Timezone: skipped'])
         self.assertNotIn('private', result.stdout + result.stderr)
         self.assertIsNone(self.final_run(calls))
 
     def test_check_direct_route(self):
         self.profile('work')
-        result, calls = self.run_box('--verbose', '--check', 'work', FAKE_CHECK='Configuration: ok\nSOCKS5: ok\nDNS: ok')
+        result, calls = self.run_box('--verbose', '--check', 'work', FAKE_CHECK='Configuration: ok\nSOCKS5: ok\nDNS: ok\nTimezone: ok')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.splitlines(), ['Configuration: ok', 'Intermediate: skipped',
-                         'SOCKS5: ok', 'DNS: ok', 'Country: skipped'])
+                         'SOCKS5: ok', 'DNS: ok', 'Country: skipped', 'Timezone: ok'])
         self.assertNotIn('secret', result.stderr + result.stdout)
         self.assertNotIn('provider.example', result.stderr + result.stdout)
         self.assertFalse(any('up' in c['argv'] or 'agent' in c['argv'] for c in calls))
-        _, calls = self.run_box('--check', 'work', FAKE_CHECK='Configuration: ok\nSOCKS5: ok\nDNS: ok')
+        _, calls = self.run_box('--check', 'work', FAKE_CHECK='Configuration: ok\nSOCKS5: ok\nDNS: ok\nTimezone: ok')
         self.assertFalse(any('build' in c['argv'] or '--build' in c['argv'] for c in calls))
+
+    def test_check_timezone_failure_is_read_only(self):
+        for zone in (None, 'Europe/Amsterdam'):
+            path = self.profile('work', TZ=zone)
+            original = path.read_bytes()
+            detail = f'Timezone-Detail: configured={zone or "unset"} detected=America/Detroit country=US'
+            result, calls = self.run_box('--check', 'work', FAKE_CHECK=(
+                'Configuration: ok\nSOCKS5: ok\nDNS: ok\nTimezone: failed\n' + detail +
+                '\nTimezone-Detail: configured=secret detected=America/Detroit country=US'))
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('Timezone: failed', result.stdout)
+            self.assertIn(detail, result.stderr)
+            self.assertNotIn('secret', result.stderr + result.stdout)
+            self.assertEqual(path.read_bytes(), original)
+            env = self.final_run(calls)['env']
+            self.assertEqual((env['TZ'], env['EXPECTED_TZ']), (zone or 'UTC', zone or ''))
+
+    def test_detect_timezone(self):
+        for key, line in [(b'\n', '#TZ=\n'), (b'y\n', 'TZ=\n'), (b'yes\n', ''), (b'n\n', '#TZ=\n')]:
+            path = self.profile('work', agent='agy', TZ=None)
+            original = path.read_text() + '# keep\n' + line
+            path.write_text(original)
+            screen, code, calls = self.pick([key], until=b'[Y/n]', args=('work',))
+            self.assertIn(b'Detected exit timezone: America/Detroit (US)', screen)
+            if key == b'n\n':
+                self.assertEqual(path.read_text(), original)
+                self.assertNotEqual(code, 0)
+                self.assertFalse(any('up' in c['argv'] or 'agent' in c['argv'] for c in calls))
+            else:
+                self.assertEqual(code, 37)
+                self.assertEqual(path.read_text(), original.removesuffix(line) + 'TZ=America/Detroit\n')
+                self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+                run = self.final_run(calls)
+                self.assertEqual(run['timezone'], 'America/Detroit\n')
+                self.assertEqual(run['env']['EXPECTED_TZ'], 'America/Detroit')
 
     def test_gateway_failure_suggests_check(self):
         self.profile('work')
         result, _ = self.run_box('work', FAKE_UNHEALTHY='yes')
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('ai-box --check work', result.stderr)
+        self.assertIn('detected=America/Detroit country=US', result.stderr)
+        self.assertNotIn('secret', result.stderr)
 
     # --- stopping ------------------------------------------------------------
     def test_down_stops_the_profile_project_without_other_settings(self):
@@ -320,7 +364,7 @@ elif sys.argv[1:2] == ['rename-window'] and sys.argv[-1] == os.environ.get('FAKE
         self.assertNotIn('HOST_SSH_DIR', text)
         # Defaults are visible but commented out.
         self.assertIn('\n#MOUNTS=~/dev,~/.ssh:/home/agent/.ssh,~/.orca,~/.codex/sessions:ro,~/.cache/ms-playwright:/home/agent/.cache/ms-playwright\n', text)
-        self.assertIn('\n#TZ=Europe/Amsterdam\n', text)
+        self.assertIn('\n#TZ=\n', text)
         self.assertIn('\n#BOX_LOCALE=en_US.UTF-8\n', text)
         self.assertIn('\n#ALLOW_SHARED_PROXY=0\n', text)
         self.assertEqual((self.tmp / 'calls.editor').read_text().strip(), str(path))
@@ -1865,6 +1909,16 @@ elif sys.argv[1:2] == ['rename-window'] and sys.argv[-1] == os.environ.get('FAKE
                 run = self.final_run(calls)
                 self.assertFalse(any('/tmp/.X11-unix' in m for m in self.run_mounts(run)), run['argv'])
                 self.assertFalse(any(a.startswith('DISPLAY=') for a in run['argv']), run['argv'])
+
+    def test_missing_or_invalid_timezone_stops_before_docker(self):
+        for zone in (None, '', '/etc/passwd', '../UTC', 'Europe/Unknown', 'zone.tab', 'A B'):
+            self.profile('work', TZ=zone)
+            result, calls = self.run_box('work', TZ='Europe/Berlin')
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('TZ', result.stderr)
+            if not zone:
+                self.assertIn('ai-box work', result.stderr)
+            self.assertFalse(calls)
 
     def test_timezone_file_written_for_agent(self):
         self.profile('work')

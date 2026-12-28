@@ -33,7 +33,12 @@ def start_gateway(name, exit_ip, *options):
            '--sysctl', 'net.ipv6.conf.default.disable_ipv6=1', '--sysctl', 'net.ipv4.ip_unprivileged_port_start=1024',
            *options, image)
     wait_for_mihomo(name)
-    time.sleep(0.5)
+    for _ in range(50):
+        if not gateway_exec('nft', 'get', 'element', 'inet', 'ai_guard', 'country_allowed', '{ tcp }',
+                            container=name, check=False).returncode:
+            return
+        time.sleep(0.1)
+    raise RuntimeError('gateway lease did not open')
 
 
 def verify_failure(container, first_hop):
@@ -74,6 +79,7 @@ try:
                '--entrypoint', 'python3', image, '-u', '/test')
     proxy_ip = address(proxy)
     env = [
+        '-v', f'{ROOT}/tests/mock_geoip.sh:/usr/local/bin/curl:ro', '-e', 'EXPECTED_TZ=Europe/Amsterdam',
         '-e', 'SOCKS5_PORT=1080', '-e', 'SOCKS5_USER=test', '-e',
         'SOCKS5_PASS=test', '-e', 'EXPECTED_EXIT_COUNTRY=', '-e', 'LANG=en_US.UTF-8', '-e', 'LC_ALL=en_US.UTF-8',
     ]

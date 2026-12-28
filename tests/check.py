@@ -151,6 +151,55 @@ class Checks(unittest.TestCase):
         self.assertIn('launcher', result.stderr)
         self.assertNotIn('secret', result.stderr)
 
+    def test_timezone_equivalence(self):
+        import sys
+        with patch.object(sys, 'path', [str(ROOT), *sys.path]):
+            from timezone_guard import timezones_match
+        for configured, country, detected, matches in (
+            ('America/New_York', 'US', 'America/Detroit', True),
+            ('America/Denver', 'US', 'America/Phoenix', False),
+            ('America/New_York', 'US', 'America/Los_Angeles', False),
+            ('Europe/Amsterdam', 'DE', 'Europe/Berlin', False),
+            ('Europe/Kiev', 'UA', 'Europe/Kyiv', True),
+            ('Europe/Amsterdam', 'NL', 'Europe/Amsterdam', True),
+        ):
+            self.assertEqual(timezones_match(configured, country, detected), matches, configured)
+
+    def test_geoip_fallback_and_cache(self):
+        import runpy
+        import sys
+        with patch.object(sys, 'path', [str(ROOT), *sys.path]):
+            guard = runpy.run_path(str(ROOT / 'country-guard.py'))
+        requests = []
+        def curl(args, **kwargs):
+            self.assertIn('--reuid=65532', args)
+            requests.append(args[-1])
+            status = b'200'
+            if 'dns-query' in args[-1]:
+                data = {'Answer': [{'type': 1, 'data': '192.0.2.1'}]}
+            else:
+                self.assertIn('--resolve', args)
+                data = {'ip': '192.0.2.2', 'timezone': 'Europe/Amsterdam', 'country_code': 'NL'}
+                if 'ipinfo.io' in args[-1]:
+                    data.update(country='NL', timezone='Europe/Amsterdam')
+                    status = b'302'
+            return subprocess.CompletedProcess(args, 0, json.dumps(data).encode(), status)
+
+        with patch('subprocess.run', side_effect=curl):
+            lookup = guard['lookup_geoip']
+            for _ in range(2):
+                self.assertEqual(lookup('192.0.2.2'), ('Europe/Amsterdam', 'NL'))
+            self.assertEqual(len(requests), 4)
+            self.assertIsNone(lookup('192.0.2.3'))
+            self.assertIsNone(lookup('192.0.2.3'))
+            self.assertEqual(len(requests), 12)
+
+    def test_expected_timezone_validation(self):
+        for zone, ok in [('', True), ('Europe/Amsterdam', True), ('../etc/passwd', False), ('zone.tab', False)]:
+            proc = subprocess.run(['python3', ROOT / 'country-guard.py', '--validate'],
+                                  env=dict(os.environ, EXPECTED_TZ=zone), capture_output=True)
+            self.assertEqual(proc.returncode == 0, ok)
+
     def test_country_validation(self):
         for country, success in [('', True), ('NL', True), ('TR', True), ('ZZ', False), ('NLD', False), ('nl', False)]:
             result = subprocess.run(['python3', str(ROOT / 'country-guard.py'), '--validate'],
@@ -170,6 +219,12 @@ class Checks(unittest.TestCase):
             images.add(tuple(sorted((name, svc['image']) for name, svc in config_data['services'].items())))
             self.assertIn('agent-home', config_data['volumes'])
             self.assertNotIn('claude-home', config_data['volumes'])
+            environment = config_data['services']['agent']['environment']
+            for key in ('DISABLE_GROWTHBOOK', 'DO_NOT_TRACK', 'CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY',
+                        'CLAUDE_CODE_DISABLE_FEEDBACK_COMMAND'):
+                self.assertEqual(environment[key], '1')
+            self.assertNotIn('CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS', environment)
+            self.assertNotIn('CLAUDE_CODE_DISABLE_CURRENT_DATE', environment)
             agent_volumes = config_data['services']['agent']['volumes']
             self.assertTrue(any(v.get('source') == 'agent-home' and v.get('target') == '/home/agent'
                                 for v in agent_volumes), agent_volumes)
