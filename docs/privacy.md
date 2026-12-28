@@ -14,7 +14,7 @@
 - **Hostname.** У каждого профиля свой постоянный `desktop-XXXXXXX`.
 - **Идентификатор устройства.** У каждого профиля свой: агент создаёт его при первом запуске. Авторизация, история, память и настройки агента у профилей тоже раздельные.
 - **Учётные данные хоста.** Токены Claude, GitHub и credential helpers хоста в контейнер не попадают.
-- **Телеметрия.** Для Claude Code ai-box задаёт `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`, `DISABLE_TELEMETRY=1` и `DISABLE_ERROR_REPORTING=1`. Отдельно выставлены `DISABLE_GROWTHBOOK=1`, `DO_NOT_TRACK=1`, `CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY=1` и `CLAUDE_CODE_DISABLE_FEEDBACK_COMMAND=1`. Шлюз блокирует домены Datadog, Sentry и Statsig. Сам `api.anthropic.com` тоже принимает события, но без него агент не работает. У Antigravity CLI шлюз блокирует `play.googleapis.com` и `sentry.io`. Выключите **Enable Telemetry** в `/config` вручную.
+- **Телеметрия.** Для Claude Code ai-box задаёт `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`, `DISABLE_TELEMETRY=1` и `DISABLE_ERROR_REPORTING=1`. Отдельно выставлены `DISABLE_GROWTHBOOK=1`, `DO_NOT_TRACK=1`, `CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY=1` и `DISABLE_FEEDBACK_COMMAND=1`. Шлюз блокирует домены Datadog, Sentry и Statsig. Сам `api.anthropic.com` тоже принимает события, но без него агент не работает. У Antigravity CLI шлюз блокирует `play.googleapis.com` и `sentry.io`. Выключите **Enable Telemetry** в `/config` вручную.
 - **Автообновление** у обоих агентов выключено.
 
 ## Вход по OAuth

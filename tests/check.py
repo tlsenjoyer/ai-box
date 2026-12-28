@@ -221,7 +221,7 @@ class Checks(unittest.TestCase):
             self.assertNotIn('claude-home', config_data['volumes'])
             environment = config_data['services']['agent']['environment']
             for key in ('DISABLE_GROWTHBOOK', 'DO_NOT_TRACK', 'CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY',
-                        'CLAUDE_CODE_DISABLE_FEEDBACK_COMMAND'):
+                        'DISABLE_FEEDBACK_COMMAND'):
                 self.assertEqual(environment[key], '1')
             self.assertNotIn('CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS', environment)
             self.assertNotIn('CLAUDE_CODE_DISABLE_CURRENT_DATE', environment)
