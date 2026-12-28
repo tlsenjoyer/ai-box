@@ -136,7 +136,7 @@ ai-box ИМЯ --resume UUID                     # дальше
 
 Antigravity CLI подключается к тем же точкам: в его конфигурации MCP укажите `"command": "host-mcp", "args": ["remnawave"]` или `"url": "http://127.0.0.1:8765/mcp"`.
 
-**MCP только в нужных проектах.** Сервер из глобальной конфигурации занимает контекст модели в каждой сессии. Remnawave поэтому подключён только в `vpn-ansible`, `remnawave-bedolaga-cabinet` и `remnawave-bedolaga-telegram-bot`. Пересобирать образ не нужно; уже открытые сессии увидят изменение после перезапуска.
+**MCP только в нужных проектах.** Сервер из глобальной конфигурации занимает контекст модели в каждой сессии. Remnawave поэтому подключён только в `vpn-ansible`, `remnawave-bedolaga-cabinet`, `remnawave-bedolaga-telegram-bot` и `remnawave-subscription-page`. Пересобирать образ не нужно; уже открытые сессии увидят изменение после перезапуска.
 
 - Claude Code: в каталоге каждого нужного проекта выполните `claude mcp add -s local remnawave -- host-mcp remnawave`, затем уберите глобальную запись: `claude mcp remove -s user remnawave`. Настройка лежит в домашнем томе, поэтому повторите её в каждом новом профиле.
 - Antigravity CLI: уберите сервер из `~/.gemini/config/` и положите в нужный проект плагин `.agents/plugins/ai-box-remnawave/` с файлами `plugin.json` и `mcp_config.json`. Он действует во всех профилях. Чтобы он не попал в Git, добавьте каталог в `.git/info/exclude`. Ссылка из `.agents/plugins.json` на каталог вне репозитория не работает: agy такие плагины пропускает.
