@@ -60,7 +60,7 @@ fi
 # Sessions of one profile share this port; a session that finds it taken retries until it frees up.
 for entry in ${HOST_MCP_PORTS:-}; do
     (while :; do
-        socat "TCP-LISTEN:${entry#*=},bind=127.0.0.1,reuseaddr,fork" "EXEC:host-mcp ${entry%%=*}"
+        socat "TCP-LISTEN:${entry#*=},bind=127.0.0.1,reuseaddr,fork" "EXEC:host-mcp ${entry%%=*}" || true  # errexit would end the loop; Ctrl+C in a shell stops socat
         sleep 2
     done) >/dev/null 2>&1 &
 done

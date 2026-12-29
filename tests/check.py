@@ -55,6 +55,19 @@ class Checks(unittest.TestCase):
             time.sleep(0.05)
         self.fail('entrypoint helpers are still running')
 
+    def test_host_mcp_relay_restarts_after_socat_fails(self):
+        with tempfile.TemporaryDirectory() as directory:
+            calls = Path(directory, 'calls')
+            calls.touch()
+            socat = Path(directory, 'socat')
+            socat.write_text(f'#!/bin/sh\necho >>"{calls}"\nexit 130\n')  # as after SIGINT
+            socat.chmod(0o755)
+            env = {**os.environ, 'HOME': directory, 'PATH': f'{directory}:{os.environ["PATH"]}',
+                   'HOST_MCP_PORTS': 'x=1'}
+            result = run_entrypoint('sh', '-c', 'for i in $(seq 100); do [ $(wc -l <"$0") -ge 2 ] && break; '
+                                    'sleep 0.1; done; wc -l <"$0"', str(calls), env=env)
+            self.assertGreaterEqual(int(result.stdout), 2, 'the relay loop gave up after one failure')
+
     def test_credentials(self):
         env = dict(SOCKS5_HOST='203.0.113.1', SOCKS5_PORT='1080',
                    SOCKS5_USER='user:@ /', SOCKS5_PASS='p$\n:@')
