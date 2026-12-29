@@ -889,6 +889,7 @@ def launch(name, rest, force_build=False, verbose=False, diagnostics=None, shell
     if not HOSTNAME_RE.fullmatch(env['BOX_HOSTNAME']):
         die('BOX_HOSTNAME must be a valid hostname')
     try:
+        profiles.check_expected_exit_country(env['EXPECTED_EXIT_COUNTRY'])
         profiles.check_host_ports(env['HOST_PORTS'])
         profiles.check_blocked_docker_ports(env['BLOCKED_DOCKER_PORTS'])
         profiles.check_blocked_domains(env['BLOCKED_DOMAINS'])

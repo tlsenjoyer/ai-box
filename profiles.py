@@ -142,6 +142,18 @@ def _gateway_config():
     return module
 
 
+def _country_guard():
+    spec = importlib.util.spec_from_file_location('country_guard', Path(__file__).with_name('country-guard.py'))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def check_expected_exit_country(raw):
+    """Raise ValueError unless `raw` is empty or a valid ISO 3166-1 alpha-2 code (same rules as the gateway)."""
+    _country_guard().expected_country(raw)
+
+
 def proxy_key(values):
     """Normalized (host, port, user, password) of a profile's SOCKS5, for equality only; never printed.
 

@@ -862,6 +862,16 @@ elif sys.argv[1:2] == ['rename-window'] and sys.argv[-1] == os.environ.get('FAKE
                 self.assertIn('BLOCKED_DOMAINS', result.stderr)
                 self.assertIsNone(self.final_run(calls))
 
+    def test_invalid_expected_exit_country_is_refused(self):
+        for bad in ('UK', 'nl', 'NLD', 'ZZ'):
+            with self.subTest(bad=bad):
+                self.profile('work', EXPECTED_EXIT_COUNTRY=bad)
+                for args in (('work',), ('--check', 'work')):
+                    result, calls = self.run_box(*args)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn('EXPECTED_EXIT_COUNTRY', result.stderr)
+                    self.assertEqual(calls, [])
+
     def test_shell_runs_bash_with_args_and_supports_picker(self):
         self.profile('work', agent='agy')
         result, calls = self.run_box('--shell', 'work', '-c', 'gh auth status')
