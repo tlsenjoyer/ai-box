@@ -62,7 +62,7 @@ WAYLAND_CLIPBOARD = {
 WINDOWS_POWERSHELL = '/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe'
 CHILDREN = set()
 MCP_NAME = re.compile(r'[a-z0-9][a-z0-9_-]{0,63}')
-RESERVED_PORTS = {53, 17080}  # the profile's resolver and port-forwarding relay
+RESERVED_PORTS = {53, 5353, 17080}  # the profile's resolver, its DoH proxy and port-forwarding relay
 DOCKER_SOCKET = os.environ.get('AI_BOX_DOCKER_SOCKET', '/var/run/docker.sock')
 DOCKER_RETRY_SECONDS = 2  # while the Docker daemon is unavailable
 DOCKER_SETTLE_SECONDS = 1  # list again this long after an event, in case the first list was early
@@ -94,7 +94,7 @@ def host_mcp_servers(path=None):
               and 1 <= value <= 65535 and value not in RESERVED_PORTS):
             servers[name] = ('port', value)
         else:
-            raise ValueError(f'{path}: {name!r} needs an absolute "unix" path or a "port" other than 53 and 17080')
+            raise ValueError(f'{path}: {name!r} needs an absolute "unix" path or a "port" other than 53, 5353 and 17080')
     return servers
 
 

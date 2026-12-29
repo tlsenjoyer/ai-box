@@ -746,7 +746,7 @@ class Integrations(unittest.TestCase):
             def entry(port, ip='0.0.0.0', kind='tcp'):
                 return {'IP': ip, 'PrivatePort': 5432, 'PublicPort': port, 'Type': kind}
             containers = [{'Ports': [entry(published), entry(published, '::'), {'PrivatePort': 80, 'Type': 'tcp'}]},
-                          {'Ports': [entry(blocked, '127.0.0.1'), entry(17080), entry(other_address, '192.0.2.1'),
+                          {'Ports': [entry(blocked, '127.0.0.1'), entry(17080), entry(5353), entry(other_address, '192.0.2.1'),
                                      entry(unpublished, kind='udp')]}, {'Ports': None}]
             docker = socket.socket(socket.AF_UNIX)
             docker.bind(str(tmp / 'docker.sock'))
@@ -768,7 +768,7 @@ class Integrations(unittest.TestCase):
 
             result = run('docker-port', str(published), data=b'hi')
             self.assertEqual((result.returncode, result.stdout), (0, b'echo:hi'))
-            for port in (unpublished, blocked, other_address, 17080):
+            for port in (unpublished, blocked, other_address, 17080, 5353):
                 with self.subTest(port=port):
                     result = run('docker-port', str(port), data=b'hi')
                     self.assertEqual((result.returncode, result.stdout), (1, b''))

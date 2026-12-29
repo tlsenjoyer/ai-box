@@ -346,5 +346,82 @@ class Checks(unittest.TestCase):
                 self.assertNotEqual(bad.returncode, 0, bad_loc)
 
 
+    def test_doh_proxy_forwarding_fallback_and_framing(self):
+        import runpy
+        import socket
+        import struct
+        import threading
+        doh = runpy.run_path(str(ROOT / 'doh-proxy.py'))
+        query = b'\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00'
+        expected_reply = b'\x12\x34\x81\x80\x00\x01\x00\x01\x00\x00\x00\x00'
+
+        # SERVFAIL preserves TXID and RD bit.
+        sf = doh['servfail_response'](query)
+        self.assertEqual(sf[:2], b'\x12\x34')
+        self.assertEqual(struct.unpack('!H', sf[2:4])[0], 0x8182)
+        self.assertEqual(doh['servfail_response'](b'\x12\x34'), b'')
+        self.assertEqual(doh['query_upstream'](b'short'), b'')
+
+        # Fallback from failing first upstream to second upstream, plus TXID validation.
+        attempts = []
+
+        class FakeResp:
+            def __init__(self, status, body):
+                self.status = status
+                self._body = body
+
+            def read(self, _n=None):
+                return self._body
+
+        class FakeConn:
+            def __init__(self, ip, hostname, port=443, timeout=4.0, context=None):
+                self.ip = ip
+                self.hostname = hostname
+                self.port = port
+
+            def request(self, method, path, body=None, headers=None):
+                attempts.append((self.ip, self.hostname, self.port, method, path, headers.get('Content-Type')))
+                if self.ip == '1.1.1.1':
+                    raise OSError('blocked')
+
+            def getresponse(self):
+                if self.ip == '1.0.0.1':
+                    return FakeResp(200, expected_reply)
+                return FakeResp(200, b'\x99\x99' + expected_reply[2:])
+
+            def close(self):
+                pass
+
+        with patch.dict(doh['query_upstream'].__globals__, {'_PinnedHTTPSConnection': FakeConn}):
+            reply = doh['query_upstream'](query, upstreams=('1.1.1.1', '1.0.0.1'), context=object())
+            self.assertEqual(reply, expected_reply)
+            self.assertEqual([a[0] for a in attempts], ['1.1.1.1', '1.0.0.1'])
+            self.assertEqual(attempts[0][1:4], ('cloudflare-dns.com', 443, 'POST'))
+            # Mismatched TXID is rejected and falls back to SERVFAIL.
+            bad_reply = doh['query_upstream'](query, upstreams=('9.9.9.9',), context=object())
+            self.assertEqual(bad_reply, sf)
+
+        # UDP and TCP framing handlers round-trip queries cleanly.
+        udp = doh['_UDPServer'](('127.0.0.1', 0), doh['_make_udp_handler'](lambda q: expected_reply if q == query else b''))
+        tcp = doh['_TCPServer'](('127.0.0.1', 0), doh['_make_tcp_handler'](lambda q: expected_reply if q == query else b''))
+        threading.Thread(target=udp.serve_forever, daemon=True).start()
+        threading.Thread(target=tcp.serve_forever, daemon=True).start()
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                s.settimeout(2)
+                s.sendto(query, udp.server_address)
+                self.assertEqual(s.recv(4096), expected_reply)
+            with socket.create_connection(tcp.server_address, timeout=2) as s:
+                s.sendall(struct.pack('!H', len(query)) + query)
+                hdr = s.recv(2)
+                (ln,) = struct.unpack('!H', hdr)
+                self.assertEqual(s.recv(ln), expected_reply)
+        finally:
+            udp.shutdown()
+            tcp.shutdown()
+            udp.server_close()
+            tcp.server_close()
+
+
 if __name__ == '__main__':
     unittest.main()

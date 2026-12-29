@@ -77,7 +77,7 @@ ip route del default via "$router" dev eth0 2>/dev/null || true
 ip route replace default via "$router" dev eth0 metric 100
 cleanup() {
     trap - EXIT TERM INT
-    kill "${mihomo_pid:-}" "${dns_pid:-}" "${country_pid:-}" "${relay_pid:-}" 2>/dev/null || true
+    kill "${mihomo_pid:-}" "${doh_pid:-}" "${dns_pid:-}" "${country_pid:-}" "${relay_pid:-}" 2>/dev/null || true
     wait 2>/dev/null || true
     # Never remove the firewall or routes on exit.
 }
@@ -89,9 +89,13 @@ if [[ ${AI_BOX_CHECK:-} == 1 ]]; then
 fi
 python3 /usr/local/bin/mihomo-run.py >"$mihomo_log" 2>&1 &
 mihomo_pid=$!
+setpriv --reuid=65534 --regid=65534 --clear-groups --bounding-set=-all \
+    python3 /usr/local/bin/doh-proxy.py &
+doh_pid=$!
 unbound -d -c /etc/unbound/gateway.conf &
 dns_pid=$!
 printf '%s\n' "$mihomo_pid" > /run/mihomo.pid
+printf '%s\n' "$doh_pid" > /run/doh.pid
 printf '%s\n' "$dns_pid" > /run/dns.pid
 if [[ ${AI_BOX_CHECK:-} == 1 ]]; then
     python3 /usr/local/bin/gateway-config.py --check
@@ -115,5 +119,5 @@ setpriv --reuid=65534 --regid=65534 --clear-groups --bounding-set=-all \
     python3 /usr/local/bin/portfwd.py relay &
 relay_pid=$!
 printf '%s\n' "$relay_pid" > /run/relay.pid
-wait -n "$mihomo_pid" "$dns_pid" "$country_pid" "$relay_pid" || true
+wait -n "$mihomo_pid" "$doh_pid" "$dns_pid" "$country_pid" "$relay_pid" || true
 exit 1

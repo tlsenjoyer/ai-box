@@ -12,7 +12,7 @@ python3 tests/ports.py      # нужен Docker
 bash -n entrypoint.sh agent-entrypoint.sh tests/*.sh
 ```
 
-Сетевые проверки шлюза (`tests/firewall.sh`, `tests/country.sh`, `tests/tun.sh`) запускаются внутри образа шлюза; `tests/tun.sh`:
+Сетевые проверки шлюза (`tests/firewall.sh`, `tests/country.sh`, `tests/blocked.sh`, `tests/slow-dns.sh`, `tests/tun.sh`) запускаются внутри образа шлюза; `tests/tun.sh`:
 
 ```bash
 docker run --rm --read-only --cap-drop ALL --cap-add NET_ADMIN --cap-add MKNOD \

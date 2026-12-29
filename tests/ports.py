@@ -245,7 +245,7 @@ class PortForwarding(unittest.TestCase):
         gw.serve('127.0.0.1', user_port)
         eventually(lambda: user_port in gw.forwards()['forwarded'], what='control forward')
         state = gw.forwards()
-        for service in (53, RELAY_PORT):
+        for service in (53, 5353, RELAY_PORT):
             self.assertNotIn(service, state['forwarded'])
             self.assertNotIn(service, state['waiting'])
 
@@ -357,10 +357,10 @@ class PortForwarding(unittest.TestCase):
 
     def test_relay_refuses_service_ports(self):
         gw = self.gateway()
-        for service in (53, RELAY_PORT):
+        for service in (53, 5353, RELAY_PORT):
             with socket.create_connection((gw.ip, RELAY_PORT), timeout=5) as conn:
                 conn.sendall(service.to_bytes(2, 'big') + b'x')
-                conn.settimeout(5)
+                conn.settimeout(2)  # under the DoH proxy's own 4 s, or forwarding to it would pass
                 self.assertEqual(conn.recv(100), b'', f'relay connected to service port {service}')
 
     def test_bridge_state_is_removed_when_it_stops(self):

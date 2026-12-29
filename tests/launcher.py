@@ -1046,6 +1046,13 @@ elif sys.argv[1:2] == ['rename-window'] and sys.argv[-1] == os.environ.get('FAKE
         asyncio.run(bridge.poll())
         self.assertEqual((bridge.listeners, bridge.waiting), ({}, {}))
 
+    def test_port_forwarding_leaves_gateway_services_in_the_box(self):
+        if str(ROOT) not in sys.path:
+            sys.path.insert(0, str(ROOT))
+        import portfwd
+        listening = ''.join(f'LISTEN 0 5 127.0.0.1:{port} 0.0.0.0:*\n' for port in (53, 3000, 5353, 17080))
+        self.assertEqual(portfwd.listening_ports(listening), {3000})
+
     def test_port_bridge_asks_docker_only_when_sockets_change(self):
         if str(ROOT) not in sys.path:
             sys.path.insert(0, str(ROOT))

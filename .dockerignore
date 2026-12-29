@@ -10,6 +10,7 @@
 !timezone_guard.py
 !portfwd.py
 !mihomo-run.py
+!doh-proxy.py
 !host-bridge.py
 !session-import.py
 !powershell-clipboard.sh
