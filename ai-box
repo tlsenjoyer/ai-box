@@ -169,15 +169,30 @@ def tmux_window_title(title, enabled):
         yield
         return
     saved_auto, saved_name = state.stdout.rstrip('\r\n').split('\t', 1)
+    mode = 'on' if saved_auto in ('1', 'on') else 'off'
+
+    def tmux(*args):
+        return subprocess.run(['tmux', *args], capture_output=True, text=True)
+
+    saved_format = ''
     try:
         with contextlib.suppress(OSError):
-            subprocess.run(['tmux', 'rename-window', '-t', pane, '--', title], capture_output=True)
+            if mode == 'on':
+                # tmux-resurrect saves the window name but not this format, so a title left behind by a
+                # reboot or a killed tmux server goes back to automatic naming when the session is restored.
+                saved_format = tmux('show-options', '-wqv', '-t', pane, 'automatic-rename-format').stdout.rstrip('\r\n')
+                tmux('set-window-option', '-t', pane, 'automatic-rename-format', title)
+            tmux('rename-window', '-t', pane, '--', title)  # immediate, but turns automatic-rename off
+            if mode == 'on':
+                tmux('set-window-option', '-t', pane, 'automatic-rename', 'on')
         yield
     finally:
-        mode = 'on' if saved_auto in ('1', 'on') else 'off'
         try:
-            subprocess.run(['tmux', 'rename-window', '-t', pane, '--', saved_name], capture_output=True)
-            subprocess.run(['tmux', 'set-window-option', '-t', pane, 'automatic-rename', mode], capture_output=True)
+            if mode == 'on':
+                restore = [saved_format] if saved_format else []
+                tmux('set-window-option', *([] if restore else ['-u']), '-t', pane, 'automatic-rename-format', *restore)
+            tmux('rename-window', '-t', pane, '--', saved_name)
+            tmux('set-window-option', '-t', pane, 'automatic-rename', mode)
         except OSError:
             pass
 

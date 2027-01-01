@@ -944,7 +944,11 @@ elif sys.argv[1:2] == ['rename-window'] and sys.argv[-1] == os.environ.get('FAKE
         self.assertEqual(code, 37)
         self.assertEqual(self.read_tmux_calls(), [
             ['display-message', '-p', '-t', '%3', '#{automatic-rename}\t#{window_name}'],
+            ['show-options', '-wqv', '-t', '%3', 'automatic-rename-format'],
+            ['set-window-option', '-t', '%3', 'automatic-rename-format', 'work'],
             ['rename-window', '-t', '%3', '--', 'work'],
+            ['set-window-option', '-t', '%3', 'automatic-rename', 'on'],
+            ['set-window-option', '-u', '-t', '%3', 'automatic-rename-format'],
             ['rename-window', '-t', '%3', '--', 'bash'],
             ['set-window-option', '-t', '%3', 'automatic-rename', 'on'],
         ])
